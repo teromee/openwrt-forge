@@ -1,0 +1,85 @@
+services:
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: openwrt-forge-api
+    ports:
+      - "8000:8000"
+    environment:
+      FORGE_DATA_DIR: /data
+      FORGE_ASU_BASE_URL: ${FORGE_ASU_BASE_URL:-https://sysupgrade.openwrt.org}
+      FORGE_TOH_JSON_URL: ${FORGE_TOH_JSON_URL:-https://openwrt.org/toh.json}
+      FORGE_OPENWRT_DOWNLOADS_URL: ${FORGE_OPENWRT_DOWNLOADS_URL:-https://downloads.openwrt.org}
+      FORGE_HIL_BRIDGE_URL: ${FORGE_HIL_BRIDGE_URL:-http://host.docker.internal:8003}
+      FORGE_QEMU_RUNNER_URL: ${FORGE_QEMU_RUNNER_URL:-http://qemu-runner:8001}
+      FORGE_QEMU_WEBUI_URL: ${FORGE_QEMU_WEBUI_URL:-http://localhost:8085}
+      FORGE_LOG_LEVEL: ${FORGE_LOG_LEVEL:-INFO}
+    volumes:
+      - forge_data:/data
+      - ./agent:/app/agent:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: openwrt-forge-web
+    ports:
+      - "3000:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  qemu-runner:
+    build:
+      context: ./docker/qemu-runner
+      dockerfile: Dockerfile
+    container_name: openwrt-forge-qemu-runner
+    environment:
+      FORGE_API_HOST: api
+      FORGE_API_PORT: "8000"
+    volumes:
+      - forge_data:/data
+    ports:
+      - "8085:8085"
+    expose:
+      - "8001"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  mcp:
+    build:
+      context: ./mcp-server
+      dockerfile: Dockerfile
+    container_name: openwrt-forge-mcp
+    environment:
+      FORGE_API_URL: http://api:8000
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8002"
+    ports:
+      - "8002:8002"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Upcoming phases (uncommented as services are scaffolded):
+  # - Phase 5: imagebuilder (profile: local-builder for offline / FILES= overlays)
+
+volumes:
+  forge_data:

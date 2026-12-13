@@ -1,0 +1,400 @@
+import {
+  Activity,
+  Hammer,
+  History,
+  Layers,
+  Network,
+  RotateCcw,
+  Server,
+  Sliders,
+  Wand2,
+} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  getHealth,
+  getRoles,
+  listBuilds,
+  listDevices,
+  listFleetEvents,
+  listSites,
+  listTemplates,
+} from "./api/client";
+import { AdvancedBuilder } from "./components/AdvancedBuilder";
+import { BuildHistory } from "./components/BuildHistory";
+import { SimpleWizard } from "./components/SimpleWizard";
+import { SitesPanel } from "./components/SitesPanel";
+import { TopologyView } from "./components/TopologyView";
+import {
+  INITIAL_DRAFT,
+  type AdoptionEventRecord,
+  type BuilderDraftState,
+  type BuildMode,
+  type ConfigTemplate,
+  type DeviceRecord,
+  type FirmwareBuild,
+  type HealthStatus,
+  type RolePreset,
+  type Site,
+} from "./types/forge";
+
+type NavTab = "builder" | "builds" | "sites" | "topology";
+
+const STORAGE_KEY = "openwrt_forge_state_v1";
+
+interface PersistedState {
+  draft: BuilderDraftState;
+  wizardStep: number;
+  maxUnlockedStep: number;
+  builderMode: BuildMode;
+}
+
+function loadPersisted(): PersistedState {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedState>;
+      const savedDraft = parsed.draft;
+      const migratedAdoptionEnabled =
+        typeof savedDraft?.adoptionEnabled === "boolean"
+          ? savedDraft.adoptionEnabled
+          : Boolean(savedDraft?.siteId || savedDraft?.enrollmentToken);
+      return {
+        draft: {
+          ...INITIAL_DRAFT,
+          ...(savedDraft ?? {}),
+          adoptionEnabled: migratedAdoptionEnabled,
+        },
+        wizardStep:
+          typeof parsed.wizardStep === "number" && parsed.wizardStep >= 1 && parsed.wizardStep <= 5
+            ? parsed.wizardStep
+            : 1,
+        maxUnlockedStep:
+          typeof parsed.maxUnlockedStep === "number" &&
+          parsed.maxUnlockedStep >= 1 &&
+          parsed.maxUnlockedStep <= 5
+            ? parsed.maxUnlockedStep
+            : 1,
+        builderMode: parsed.builderMode === "advanced" ? "advanced" : "simple",
+      };
+    }
+  } catch {
+    // ignore corrupted localStorage
+  }
+  return {
+    draft: INITIAL_DRAFT,
+    wizardStep: 1,
+    maxUnlockedStep: 1,
+    builderMode: "simple",
+  };
+}
+
+export function App() {
+  const initial = loadPersisted();
+  const [tab, setTab] = useState<NavTab>("builder");
+  const [builderMode, setBuilderMode] = useState<BuildMode>(initial.builderMode);
+  const [draft, setDraft] = useState<BuilderDraftState>(initial.draft);
+  const [wizardStep, setWizardStep] = useState<number>(initial.wizardStep);
+  const [maxUnlockedStep, setMaxUnlockedStep] = useState<number>(initial.maxUnlockedStep);
+
+  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [roles, setRoles] = useState<RolePreset[]>([]);
+  const [sites, setSites] = useState<Site[]>([]);
+  const [devices, setDevices] = useState<DeviceRecord[]>([]);
+  const [templates, setTemplates] = useState<ConfigTemplate[]>([]);
+  const [events, setEvents] = useState<AdoptionEventRecord[]>([]);
+  const [builds, setBuilds] = useState<FirmwareBuild[]>([]);
+
+  useEffect(() => {
+    try {
+      const toSave: PersistedState = { draft, wizardStep, maxUnlockedStep, builderMode };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [draft, wizardStep, maxUnlockedStep, builderMode]);
+
+  const refreshData = useCallback(() => {
+    getHealth().then(setHealth).catch(() => setHealth(null));
+    getRoles().then(setRoles).catch(() => {});
+    listSites().then(setSites).catch(() => {});
+    listDevices().then(setDevices).catch(() => {});
+    listTemplates().then(setTemplates).catch(() => {});
+    listFleetEvents({ limit: 40 }).then(setEvents).catch(() => {});
+    listBuilds().then(setBuilds).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshData();
+  }, [refreshData]);
+
+  useEffect(() => {
+    if (tab !== "sites" && tab !== "topology") return;
+    const timer = window.setInterval(() => {
+      listDevices().then(setDevices).catch(() => {});
+      listFleetEvents({ limit: 40 }).then(setEvents).catch(() => {});
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [tab]);
+
+  function handleBuildCreated(created: FirmwareBuild) {
+    setBuilds((prev) => [created, ...prev.filter((b) => b.id !== created.id)]);
+  }
+
+  function handleBuildUpdated(updated: FirmwareBuild) {
+    setBuilds((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
+  }
+
+  function handleUseSiteInBuilder(site: Site, token?: string) {
+    setDraft((prev) => ({
+      ...prev,
+      adoptionEnabled: true,
+      siteId: site.id,
+      controllerUrl: site.controller_url,
+      countryCode: site.country_code,
+      timezone: site.timezone,
+      autoAdopt: site.auto_adopt,
+      enrollmentToken: token ?? prev.enrollmentToken,
+    }));
+    setTab("builder");
+  }
+
+  function handleResetWizard() {
+    setDraft(INITIAL_DRAFT);
+    setWizardStep(1);
+    setMaxUnlockedStep(1);
+    setBuilderMode("simple");
+  }
+
+  return (
+    <div className="flex min-h-screen bg-slate-950 text-slate-100">
+      {/* Sidebar */}
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-800/80 bg-slate-950 p-4 md:flex">
+        <div className="flex items-center gap-2.5 px-2 py-2">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-lg shadow-indigo-600/30">
+            <Layers className="h-5 w-5" />
+          </div>
+          <div>
+            <div className="text-sm font-bold tracking-tight text-slate-100">
+              OpenWrt Forge
+            </div>
+            <div className="text-[11px] text-slate-400">Builder &amp; Fleet Controller</div>
+          </div>
+        </div>
+
+        <nav className="mt-6 space-y-1">
+          <button
+            type="button"
+            onClick={() => setTab("builder")}
+            className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
+              tab === "builder"
+                ? "bg-indigo-600/20 text-indigo-300"
+                : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Hammer className="h-4 w-4" />
+              Firmware Builder
+            </span>
+            {builderMode === "simple" && (
+              <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                {wizardStep}/5
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab("builds");
+              listBuilds().then(setBuilds).catch(() => {});
+            }}
+            className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
+              tab === "builds"
+                ? "bg-indigo-600/20 text-indigo-300"
+                : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <History className="h-4 w-4" />
+              Build History
+            </span>
+            <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
+              {builds.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab("sites");
+              listSites().then(setSites).catch(() => {});
+              listDevices().then(setDevices).catch(() => {});
+              listTemplates().then(setTemplates).catch(() => {});
+              listFleetEvents({ limit: 40 }).then(setEvents).catch(() => {});
+            }}
+            className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
+              tab === "sites"
+                ? "bg-indigo-600/20 text-indigo-300"
+                : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Server className="h-4 w-4" />
+              Sites &amp; Adoption
+            </span>
+            <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
+              {sites.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab("topology");
+              listTemplates().then(setTemplates).catch(() => {});
+            }}
+            className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
+              tab === "topology"
+                ? "bg-indigo-600/20 text-indigo-300"
+                : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Network className="h-4 w-4" />
+              Topology &amp; MCP
+            </span>
+            <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
+              {devices.length}
+            </span>
+          </button>
+        </nav>
+
+        <div className="mt-auto space-y-3">
+          <button
+            type="button"
+            onClick={handleResetWizard}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs text-slate-400 hover:border-slate-700 hover:text-slate-200"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Reset Builder Draft
+          </button>
+          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-[11px] text-slate-400">
+            <div className="font-semibold text-slate-300">Roadmap Status</div>
+            <ul className="mt-1.5 space-y-1">
+              <li className="text-emerald-300">✓ Phase 1–3A: Builder &amp; QEMU</li>
+              <li className="text-emerald-300">✓ Phase 4: Fleet, Topology &amp; MCP</li>
+              <li>• Phase 3B: Cudy UART/TFTP HIL</li>
+              <li>• Phase 5: Local ImageBuilder &amp; UI</li>
+            </ul>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="flex flex-1 flex-col">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 bg-slate-950/80 px-6 py-3.5 backdrop-blur">
+          <div className="flex items-center gap-3">
+            <h1 className="text-base font-semibold text-slate-100">
+              {tab === "builder"
+                ? "OpenWrt Firmware Builder"
+                : tab === "builds"
+                  ? "Build History & Artifacts"
+                  : tab === "topology"
+                    ? "Fleet Topology & FastMCP Server"
+                    : "Sites & Fleet Adoption Controller"}
+            </h1>
+
+            {tab === "builder" && (
+              <div className="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setBuilderMode("simple")}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition ${
+                    builderMode === "simple"
+                      ? "bg-indigo-600 text-white"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <Wand2 className="h-3.5 w-3.5" />
+                  Simple 5-Step
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBuilderMode("advanced")}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition ${
+                    builderMode === "advanced"
+                      ? "bg-indigo-600 text-white"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <Sliders className="h-3.5 w-3.5" />
+                  Advanced
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 text-xs">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${
+                health?.status === "ok"
+                  ? "bg-emerald-500/15 text-emerald-300"
+                  : "bg-rose-500/15 text-rose-300"
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              {health?.status === "ok"
+                ? `API Online • ${health.toh_cached_devices} ToH devices`
+                : "API Offline"}
+            </span>
+          </div>
+        </header>
+
+        <main className="mx-auto w-full max-w-7xl flex-1 p-6">
+          {tab === "builder" && builderMode === "simple" && (
+            <SimpleWizard
+              draft={draft}
+              setDraft={setDraft}
+              roles={roles}
+              sites={sites}
+              step={wizardStep}
+              setStep={setWizardStep}
+              maxUnlockedStep={maxUnlockedStep}
+              setMaxUnlockedStep={setMaxUnlockedStep}
+              onSwitchToAdvanced={() => setBuilderMode("advanced")}
+              onBuildCreated={handleBuildCreated}
+              onBuildUpdated={handleBuildUpdated}
+            />
+          )}
+          {tab === "builder" && builderMode === "advanced" && (
+            <AdvancedBuilder
+              draft={draft}
+              setDraft={setDraft}
+              roles={roles}
+              sites={sites}
+              onBuildCreated={handleBuildCreated}
+              onBuildUpdated={handleBuildUpdated}
+            />
+          )}
+          {tab === "builds" && (
+            <BuildHistory
+              builds={builds}
+              onRefresh={() => listBuilds().then(setBuilds).catch(() => {})}
+            />
+          )}
+          {tab === "sites" && (
+            <SitesPanel
+              sites={sites}
+              devices={devices}
+              templates={templates}
+              events={events}
+              onRefresh={refreshData}
+              onUseInBuilder={handleUseSiteInBuilder}
+            />
+          )}
+          {tab === "topology" && (
+            <TopologyView templates={templates} onFleetChanged={refreshData} />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+export default App;

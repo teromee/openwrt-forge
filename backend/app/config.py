@@ -1,0 +1,79 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="FORGE_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    data_dir: Path = Path("./data")
+    database_url: str | None = None
+    asu_base_url: str = "https://sysupgrade.openwrt.org"
+    toh_json_url: str = "https://openwrt.org/toh.json"
+    openwrt_downloads_url: str = "https://downloads.openwrt.org"
+    cache_ttl_seconds: int = 86400
+    hil_bridge_url: str = "http://host.docker.internal:8003"
+    qemu_runner_url: str = "http://qemu-runner:8001"
+    qemu_webui_url: str = "http://localhost:8085"
+    qemu_boot_timeout_sec: int = 180
+    agent_dir: Path | None = None
+    max_asu_defaults_bytes: int = 20480
+    log_level: str = "INFO"
+
+    @property
+    def resolved_agent_dir(self) -> Path:
+        if self.agent_dir is not None:
+            return self.agent_dir
+        # Default to monorepo sibling ../agent (or /app/agent inside Docker)
+        local_candidate = Path(__file__).resolve().parents[2] / "agent"
+        if local_candidate.exists():
+            return local_candidate
+        return Path(__file__).resolve().parents[1] / "agent"
+
+    @property
+    def resolved_database_url(self) -> str:
+        if self.database_url:
+            return self.database_url
+        db_path = self.data_dir.resolve() / "forge.db"
+        return f"sqlite:///{db_path.as_posix()}"
+
+    @property
+    def toh_cache_path(self) -> Path:
+        return self.data_dir / "cache" / "toh.json"
+
+    @property
+    def asu_cache_dir(self) -> Path:
+        return self.data_dir / "cache" / "asu"
+
+    @property
+    def builds_dir(self) -> Path:
+        return self.data_dir / "builds"
+
+    @property
+    def qemu_logs_dir(self) -> Path:
+        return self.data_dir / "qemu-logs"
+
+    @property
+    def hil_logs_dir(self) -> Path:
+        return self.data_dir / "hil-logs"
+
+    def ensure_dirs(self) -> None:
+        for directory in (
+            self.data_dir,
+            self.data_dir / "cache",
+            self.asu_cache_dir,
+            self.builds_dir,
+            self.qemu_logs_dir,
+            self.hil_logs_dir,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+
+
+settings = Settings()

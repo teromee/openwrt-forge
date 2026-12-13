@@ -1,0 +1,403 @@
+import type {
+  AdoptionEventRecord,
+  BuilderDraftState,
+  BuildMode,
+  ConfigTemplate,
+  DeviceRecord,
+  FirmwareBuild,
+  FleetTopology,
+  HealthStatus,
+  PackageResolveRequest,
+  PackageResolveResponse,
+  QemuPreviewStatus,
+  QemuRun,
+  ReleasesResponse,
+  RolePreset,
+  Site,
+  SiteCreateResponse,
+  TohSearchResponse,
+  TohStatusResponse,
+  TohSyncResult,
+  UciGenerateResponse,
+} from "../types/forge";
+
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  return (await res.json()) as T;
+}
+
+export function getHealth(): Promise<HealthStatus> {
+  return apiJson<HealthStatus>("/api/v1/health");
+}
+
+export function getRoles(): Promise<RolePreset[]> {
+  return apiJson<RolePreset[]>("/api/v1/builder/roles");
+}
+
+export function searchToh(query: string): Promise<TohSearchResponse> {
+  const params = new URLSearchParams();
+  if (query.trim()) params.set("q", query.trim());
+  params.set("limit", "15");
+  return apiJson<TohSearchResponse>(`/api/v1/toh/search?${params.toString()}`);
+}
+
+export function getTohStatus(): Promise<TohStatusResponse> {
+  return apiJson<TohStatusResponse>("/api/v1/toh/status");
+}
+
+export function syncToh(forceFull = false): Promise<TohSyncResult> {
+  const params = forceFull ? "?force_full=true" : "";
+  return apiJson<TohSyncResult>(`/api/v1/toh/sync${params}`, { method: "POST" });
+}
+
+export function getAsuReleases(forceRefresh = false): Promise<ReleasesResponse> {
+  const params = forceRefresh ? "?force_refresh=true" : "";
+  return apiJson<ReleasesResponse>(`/api/v1/asu/releases${params}`);
+}
+
+export function resolvePackages(
+  payload: PackageResolveRequest
+): Promise<PackageResolveResponse> {
+  return apiJson<PackageResolveResponse>("/api/v1/builder/resolve", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function buildUciPayload(draft: BuilderDraftState) {
+  return {
+    role: draft.role ?? "router",
+    hostname: draft.hostname || "openwrt-forge-node",
+    timezone: draft.timezone || "UTC",
+    country_code: (draft.countryCode || "US").slice(0, 2).toUpperCase(),
+    network: {
+      lan_proto: draft.lanProto,
+      lan_ip: draft.lanIp,
+      lan_netmask: draft.lanNetmask,
+      gateway: draft.gateway,
+      dns: draft.lanDns || draft.gateway,
+      wan_proto: draft.wanProto,
+      vlans: draft.role === "smart_ap" ? draft.vlans : [],
+    },
+    wireless: draft.ssid
+      ? [
+          {
+            radio: "radio0",
+            ssid: draft.ssid,
+            encryption: draft.wifiEncryption,
+            key: draft.wifiEncryption === "none" ? "" : draft.wifiKey,
+            network: "lan",
+            isolate: draft.guestIsolate,
+            fast_roaming: draft.fastRoaming,
+          },
+        ]
+      : [],
+    mesh:
+      draft.role === "mesh_node" || draft.role === "mesh_router"
+        ? {
+            radio: "radio1",
+            mesh_id: draft.meshId || "forge-mesh",
+            mesh_key: draft.meshKey,
+            use_batman_adv: draft.useBatmanAdv,
+          }
+        : null,
+    adoption: {
+      enabled: draft.adoptionEnabled,
+      site_id: draft.adoptionEnabled ? draft.siteId : "",
+      controller_url: draft.adoptionEnabled ? draft.controllerUrl : "",
+      enrollment_token: draft.adoptionEnabled ? draft.enrollmentToken : "",
+      auto_adopt: draft.adoptionEnabled ? draft.autoAdopt : false,
+    },
+    admin_username: draft.adminUsername || "root",
+    admin_password: draft.adminPassword,
+    ssh_authorized_key: draft.sshAuthorizedKey,
+    disabled_services: draft.disabledServices.length ? draft.disabledServices : null,
+  };
+}
+
+export function generateUci(draft: BuilderDraftState): Promise<UciGenerateResponse> {
+  return apiJson<UciGenerateResponse>("/api/v1/builder/generate-uci", {
+    method: "POST",
+    body: JSON.stringify(buildUciPayload(draft)),
+  });
+}
+
+export function listSites(): Promise<Site[]> {
+  return apiJson<Site[]>("/api/v1/sites");
+}
+
+export function createSite(payload: {
+  name: string;
+  timezone: string;
+  country_code: string;
+  controller_url: string;
+  auto_adopt: boolean;
+}): Promise<SiteCreateResponse> {
+  return apiJson<SiteCreateResponse>("/api/v1/sites", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSite(
+  siteId: string,
+  payload: Partial<{
+    name: string;
+    timezone: string;
+    country_code: string;
+    controller_url: string;
+    auto_adopt: boolean;
+  }>
+): Promise<Site> {
+  return apiJson<Site>(`/api/v1/sites/${encodeURIComponent(siteId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function rotateSiteToken(siteId: string): Promise<SiteCreateResponse> {
+  return apiJson<SiteCreateResponse>(
+    `/api/v1/sites/${encodeURIComponent(siteId)}/rotate-token`,
+    { method: "POST" }
+  );
+}
+
+export function deleteSite(siteId: string): Promise<void> {
+  return apiJson<void>(`/api/v1/sites/${encodeURIComponent(siteId)}`, { method: "DELETE" });
+}
+
+export function listDevices(siteId?: string): Promise<DeviceRecord[]> {
+  const qs = siteId ? `?site_id=${encodeURIComponent(siteId)}` : "";
+  return apiJson<DeviceRecord[]>(`/api/v1/devices${qs}`);
+}
+
+export function adoptDevice(
+  deviceId: string,
+  opts?: { role?: string; hostname?: string; template_id?: string | null }
+): Promise<DeviceRecord> {
+  return apiJson<DeviceRecord>(`/api/v1/devices/${encodeURIComponent(deviceId)}/adopt`, {
+    method: "POST",
+    body: JSON.stringify(opts ?? {}),
+  });
+}
+
+export function updateDevice(
+  deviceId: string,
+  payload: {
+    hostname?: string;
+    role?: string;
+    template_id?: string | null;
+    clear_template?: boolean;
+    uplink_device_id?: string | null;
+    uplink_type?: string;
+  }
+): Promise<DeviceRecord> {
+  return apiJson<DeviceRecord>(`/api/v1/devices/${encodeURIComponent(deviceId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function pushDeviceConfig(
+  deviceId: string,
+  payload?: { template_id?: string | null; note?: string }
+): Promise<DeviceRecord> {
+  return apiJson<DeviceRecord>(`/api/v1/devices/${encodeURIComponent(deviceId)}/push-config`, {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
+export function deleteDevice(deviceId: string): Promise<void> {
+  return apiJson<void>(`/api/v1/devices/${encodeURIComponent(deviceId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function listTemplates(siteId?: string): Promise<ConfigTemplate[]> {
+  const qs = siteId ? `?site_id=${encodeURIComponent(siteId)}` : "";
+  return apiJson<ConfigTemplate[]>(`/api/v1/templates${qs}`);
+}
+
+export function createTemplate(payload: {
+  site_id: string;
+  name: string;
+  role: string;
+  network_schema_json: Record<string, unknown>;
+  wireless_schema_json: Record<string, unknown>;
+  mesh_schema_json: Record<string, unknown>;
+}): Promise<ConfigTemplate> {
+  return apiJson<ConfigTemplate>("/api/v1/templates", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateTemplate(
+  templateId: string,
+  payload: Partial<{
+    name: string;
+    role: string;
+    network_schema_json: Record<string, unknown>;
+    wireless_schema_json: Record<string, unknown>;
+    mesh_schema_json: Record<string, unknown>;
+  }>
+): Promise<ConfigTemplate> {
+  return apiJson<ConfigTemplate>(`/api/v1/templates/${encodeURIComponent(templateId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteTemplate(templateId: string): Promise<void> {
+  return apiJson<void>(`/api/v1/templates/${encodeURIComponent(templateId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function getFleetTopology(siteId?: string): Promise<FleetTopology> {
+  const qs = siteId ? `?site_id=${encodeURIComponent(siteId)}` : "";
+  return apiJson<FleetTopology>(`/api/v1/fleet/topology${qs}`);
+}
+
+export function listFleetEvents(opts?: {
+  siteId?: string;
+  deviceId?: string;
+  limit?: number;
+}): Promise<AdoptionEventRecord[]> {
+  const params = new URLSearchParams();
+  if (opts?.siteId) params.set("site_id", opts.siteId);
+  if (opts?.deviceId) params.set("device_id", opts.deviceId);
+  if (opts?.limit) params.set("limit", String(opts.limit));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return apiJson<AdoptionEventRecord[]>(`/api/v1/fleet/events${qs}`);
+}
+
+export function createBuild(
+  draft: BuilderDraftState,
+  mode: BuildMode,
+  selectedImageTypes: string[] = ["sysupgrade", "squashfs"]
+): Promise<FirmwareBuild> {
+  const effectiveAdds = [...draft.addPackages];
+  if (
+    (draft.role === "mesh_node" || draft.role === "mesh_router") &&
+    draft.useBatmanAdv
+  ) {
+    if (!effectiveAdds.includes("kmod-batman-adv")) effectiveAdds.push("kmod-batman-adv");
+    if (!effectiveAdds.includes("batctl-full")) effectiveAdds.push("batctl-full");
+  }
+
+  return apiJson<FirmwareBuild>("/api/v1/builds", {
+    method: "POST",
+    body: JSON.stringify({
+      openwrt_version: draft.openwrtVersion,
+      target: draft.target,
+      profile: draft.profile,
+      role: draft.role,
+      builder_mode: mode,
+      engine: draft.engine,
+      profile_default_packages: draft.profileDefaultPackages,
+      add_packages: effectiveAdds,
+      remove_packages: draft.removePackages,
+      device_flash_mb: draft.deviceFlashMb,
+      uci_config: draft.customUciDefaults ? null : buildUciPayload(draft),
+      custom_uci_defaults: draft.customUciDefaults,
+      selected_image_types: selectedImageTypes,
+      run_qemu_preflight: draft.runQemuPreflight,
+    }),
+  });
+}
+
+export function listBuilds(): Promise<FirmwareBuild[]> {
+  return apiJson<FirmwareBuild[]>("/api/v1/builds");
+}
+
+export function getBuild(buildId: string): Promise<FirmwareBuild> {
+  return apiJson<FirmwareBuild>(`/api/v1/builds/${encodeURIComponent(buildId)}`);
+}
+
+export function deleteBuild(buildId: string): Promise<void> {
+  return apiJson<void>(`/api/v1/builds/${encodeURIComponent(buildId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function buildArtifactUrl(buildId: string, filename: string): string {
+  return `/api/v1/builds/${encodeURIComponent(buildId)}/artifacts/${encodeURIComponent(filename)}`;
+}
+
+export function buildWsUrl(buildId: string): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/api/v1/ws/builds/${encodeURIComponent(buildId)}`;
+}
+
+export function startQemuVerify(
+  buildId: string,
+  opts?: { qemu_arch?: "x86_64" | "aarch64"; run_adoption_check?: boolean; timeout_sec?: number }
+): Promise<QemuRun> {
+  const payload: Record<string, unknown> = {
+    qemu_arch: opts?.qemu_arch ?? "x86_64",
+    timeout_sec: opts?.timeout_sec ?? 180,
+  };
+  if (opts?.run_adoption_check !== undefined) {
+    payload.run_adoption_check = opts.run_adoption_check;
+  }
+  return apiJson<QemuRun>(`/api/v1/builds/${encodeURIComponent(buildId)}/qemu-verify`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function listQemuRuns(buildId?: string): Promise<QemuRun[]> {
+  const qs = buildId ? `?build_id=${encodeURIComponent(buildId)}` : "";
+  return apiJson<QemuRun[]>(`/api/v1/qemu/runs${qs}`);
+}
+
+export function getQemuRun(runId: string): Promise<QemuRun> {
+  return apiJson<QemuRun>(`/api/v1/qemu/runs/${encodeURIComponent(runId)}`);
+}
+
+export function getQemuConsole(
+  runId: string
+): Promise<{ run_id: string; status: string; console: string }> {
+  return apiJson(`/api/v1/qemu/runs/${encodeURIComponent(runId)}/console`);
+}
+
+export function stopQemuRun(runId: string): Promise<QemuRun> {
+  return apiJson<QemuRun>(`/api/v1/qemu/runs/${encodeURIComponent(runId)}/stop`, {
+    method: "POST",
+  });
+}
+
+export function qemuWsUrl(runId: string): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/api/v1/ws/qemu/${encodeURIComponent(runId)}`;
+}
+
+export function startQemuPreview(
+  buildId: string,
+  qemuArch: "x86_64" | "aarch64" = "x86_64"
+): Promise<QemuPreviewStatus> {
+  return apiJson<QemuPreviewStatus>(
+    `/api/v1/builds/${encodeURIComponent(buildId)}/qemu-preview/start?qemu_arch=${encodeURIComponent(qemuArch)}`,
+    { method: "POST" }
+  );
+}
+
+export function getQemuPreviewStatus(): Promise<QemuPreviewStatus> {
+  return apiJson<QemuPreviewStatus>("/api/v1/qemu/preview/status");
+}
+
+export function stopQemuPreview(): Promise<QemuPreviewStatus> {
+  return apiJson<QemuPreviewStatus>("/api/v1/qemu/preview/stop", { method: "POST" });
+}
