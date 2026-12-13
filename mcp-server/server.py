@@ -30,6 +30,22 @@ def _q(segment: str) -> str:
     return quote(str(segment).strip(), safe="")
 
 
+def split_openwrt_target(target: str) -> tuple[str, str]:
+    """Require exactly two non-empty target/subtarget components.
+
+    A bare target is not rewritten to ``generic``, and whitespace or
+    slash-only input is an error instead of an IndexError.
+    """
+    parts = [part.strip() for part in str(target).split("/")]
+    parts = [part for part in parts if part]
+    if len(parts) != 2:
+        raise ValueError(
+            "Target must be two non-empty components in the form target/subtarget "
+            f"(got {target!r}). A bare target is not treated as subtarget generic."
+        )
+    return parts[0], parts[1]
+
+
 async def _api_request(
     method: str,
     path: str,
@@ -105,12 +121,16 @@ async def list_openwrt_versions_and_profiles(
     target: str | None = None,
 ) -> dict[str, Any]:
     """List available OpenWrt release branches (25.12 apk, 24.10 opkg, SNAPSHOT) and optional target profiles."""
+    target_parts: tuple[str, str] | None = None
+    if version and target:
+        try:
+            target_parts = split_openwrt_target(target)
+        except ValueError as exc:
+            return {"error": str(exc)}
     releases = await _api_request("GET", "/api/v1/asu/releases")
     result: dict[str, Any] = {"releases": releases}
-    if version and target:
-        parts = [p for p in target.strip().strip("/").split("/", 1) if p]
-        target_name = parts[0]
-        subtarget_name = parts[1] if len(parts) > 1 else "generic"
+    if target_parts is not None:
+        target_name, subtarget_name = target_parts
         result["target_profiles"] = await _api_request(
             "GET",
             f"/api/v1/asu/profiles/{_q(version)}/{_q(target_name)}/{_q(subtarget_name)}",
