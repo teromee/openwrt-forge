@@ -32,6 +32,11 @@ class TohDevice(BaseModel):
     comments: str = ""
     installation_method: str = ""
     recovery_method: str = ""
+    # Canonical OpenWrt ASU profile when the hardware audit names exactly one key.
+    # None when the device is ambiguous or has no reviewed id. Never a fabricated slug.
+    profile_id: str | None = None
+    profile_candidates: list[str] = Field(default_factory=list)
+    profile_verified: bool = False
     score: float = 0.0
     warnings: list[str] = Field(default_factory=list)
 

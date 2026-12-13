@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 from app.schemas.builder import TohDevice, TohSearchResponse
+from app.services.profile_catalog import reviewed_profile_ids
 
 _NUM_RE = re.compile(r"(\d+(?:\.\d+)?)")
 _CUDY_3000_RE = re.compile(r"\b(WR3000|TR3000|RE3000)", re.IGNORECASE)
@@ -28,6 +29,41 @@ def _to_str(val: Any) -> str:
     if isinstance(val, list):
         return ", ".join(str(v) for v in val if v is not None)
     return str(val).strip()
+
+
+def _to_str_list(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return [str(item).strip() for item in val if str(item).strip()]
+    text = str(val).strip()
+    if not text:
+        return []
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def _assign_profile_ids(dev: TohDevice, row: dict[str, Any]) -> None:
+    """Keep an explicit profile id from the row, otherwise apply the reviewed catalog.
+
+    Live rows that carry neither an explicit id nor a reviewed match stay unverified.
+    They are not slugified into a profile id.
+    """
+    explicit_id = _to_str(row.get("profileid"))
+    explicit_candidates = _to_str_list(row.get("profilecandidates"))
+    if explicit_id or explicit_candidates:
+        candidates = list(explicit_candidates)
+        if explicit_id and explicit_id not in candidates:
+            candidates.insert(0, explicit_id)
+    else:
+        candidates = list(reviewed_profile_ids(dev.brand, dev.model, dev.version))
+
+    dev.profile_candidates = candidates
+    if len(candidates) == 1:
+        dev.profile_id = candidates[0]
+        dev.profile_verified = True
+    else:
+        dev.profile_id = None
+        dev.profile_verified = False
 
 
 def _to_float_mb(val: Any) -> float | None:
@@ -87,6 +123,8 @@ def _device_to_canonical_dict(dev: TohDevice) -> dict[str, Any]:
         "comments": dev.comments,
         "installationmethod": dev.installation_method,
         "recoverymethod": dev.recovery_method,
+        "profileid": dev.profile_id,
+        "profilecandidates": list(dev.profile_candidates),
     }
 
 
@@ -176,6 +214,7 @@ class TohService:
             )
             if not (dev.brand or dev.model):
                 continue
+            _assign_profile_ids(dev, row)
             dev.warnings = _build_device_warnings(dev)
             devices.append(dev)
         return devices
