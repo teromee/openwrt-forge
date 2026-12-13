@@ -96,3 +96,29 @@ def test_uci_generator_rejects_newline_injection() -> None:
     )
     with pytest.raises(ValueError, match="newlines"):
         svc.generate(req)
+
+
+def test_uci_request_rejects_shell_injection_vectors_and_escapes_json() -> None:
+    with pytest.raises(ValueError, match="admin_username"):
+        UciGenerateRequest(admin_username='root"; reboot #')
+
+    with pytest.raises(ValueError, match="Radio identifier"):
+        WirelessSsidConfig(radio="radio0; rm -rf /")
+
+    with pytest.raises(ValueError, match="service name"):
+        UciGenerateRequest(disabled_services=["dnsmasq", "../etc/passwd"])
+
+    with pytest.raises(ValueError, match="heredoc delimiter"):
+        UciGenerateRequest(ssh_authorized_key="ssh-ed25519 AAAA...\nEOF_SSH\nreboot")
+
+    svc = UciGeneratorService(agent_dir=AGENT_DIR, max_asu_bytes=20480)
+    res = svc.generate(
+        UciGenerateRequest(
+            role=DeviceRole.ROUTER,
+            admin_username="forgeadmin",
+            admin_password="StrongPassword123!",
+        )
+    )
+    assert res.fits_asu_limit is True
+    assert "printf '%s:x:0:0:Forge Admin:/root:/bin/ash\\n' forgeadmin >> /etc/passwd" in res.script
+    assert "json_esc()" in res.script

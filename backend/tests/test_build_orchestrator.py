@@ -167,3 +167,34 @@ async def test_execute_asu_build_records_failure_on_asu_error(tmp_path: Path) ->
             assert "500" in refreshed.conflict_report_json["build_error"]
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_execute_asu_build_fails_when_zero_images_returned(tmp_path: Path) -> None:
+    engine, SessionFactory, orch = _make_orchestrator(tmp_path)
+
+    def empty_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"bin_dir": "abc", "images": []})
+
+    try:
+        with SessionFactory() as db:
+            build = orch.create_build_record(
+                db,
+                FirmwareBuildCreate(
+                    openwrt_version="25.12.6",
+                    target="x86/64",
+                    profile="generic",
+                    role=DeviceRole.ROUTER,
+                ),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(empty_handler)) as client:
+            await orch.execute_asu_build(build.id, SessionFactory, http_client=client)
+
+        with SessionFactory() as db:
+            refreshed = db.get(FirmwareBuild, build.id)
+            assert refreshed is not None
+            assert refreshed.status == BuildStatus.FAILED.value
+            assert "without returning any downloadable" in refreshed.conflict_report_json["build_error"]
+    finally:
+        engine.dispose()

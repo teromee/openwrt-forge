@@ -67,6 +67,29 @@ def _require_device_secret(device: Device | None, authorization: str | None) -> 
     return device
 
 
+def _validate_uplink_device(
+    db: Session,
+    device_id: str,
+    uplink_device_id: str | None,
+) -> str | None:
+    if not uplink_device_id:
+        return None
+    cleaned = uplink_device_id.strip()
+    if not cleaned:
+        return None
+    if cleaned == device_id:
+        raise HTTPException(
+            status_code=422,
+            detail="A device cannot set itself as its own uplink.",
+        )
+    if db.get(Device, cleaned) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Uplink device not found.",
+        )
+    return cleaned
+
+
 # ---------------------------------------------------------------------------
 # Agent Wire Protocol: Inform, Config Pull, Ack
 # ---------------------------------------------------------------------------
@@ -232,7 +255,7 @@ def agent_pull_config(
         uci_batch, digest = compile_device_uci_batch(device, template, site)
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail=str(exc),
         ) from exc
 
@@ -375,7 +398,9 @@ def update_device(
         device.template_id = tpl.id
         config_changed = True
     if payload.uplink_device_id is not None:
-        device.uplink_device_id = payload.uplink_device_id or None
+        device.uplink_device_id = _validate_uplink_device(
+            db, device.id, payload.uplink_device_id
+        )
     if payload.uplink_type is not None:
         device.uplink_type = payload.uplink_type
     if payload.ip_address is not None:
@@ -422,7 +447,9 @@ def adopt_device(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Config template not found")
         device.template_id = tpl.id
     if payload and payload.uplink_device_id:
-        device.uplink_device_id = payload.uplink_device_id
+        device.uplink_device_id = _validate_uplink_device(
+            db, device.id, payload.uplink_device_id
+        )
     if payload and payload.uplink_type:
         device.uplink_type = payload.uplink_type
 

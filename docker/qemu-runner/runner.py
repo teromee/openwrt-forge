@@ -9,6 +9,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -246,8 +247,25 @@ def _probe_http_ready(port: int) -> tuple[bool, str]:
     except urllib.error.HTTPError as exc:
         # 301/302/401/403 all prove LuCI/uhttpd answered cleanly over HTTP
         return True, f"HTTP {exc.code}"
-    except Exception as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         return False, str(exc)
+
+
+def _open_log_writer(log_path: str | None) -> tuple[Callable[[str], None], Callable[[], None]]:
+    if not log_path:
+        return (lambda _line: None), (lambda: None)
+    log_file = Path(log_path)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    fh = log_file.open("w", encoding="utf-8")
+
+    def _write(line: str) -> None:
+        fh.write(line + "\n")
+        fh.flush()
+
+    def _close() -> None:
+        fh.close()
+
+    return _write, _close
 
 
 class PreviewStartRequest(BaseModel):
@@ -262,6 +280,7 @@ class PreviewManager:
     """Manages a single live interactive QEMU OpenWrt VM with LuCI exposed on host port 8085."""
 
     def __init__(self) -> None:
+        self._lock = asyncio.Lock()
         self.proc: asyncio.subprocess.Process | None = None
         self.task: asyncio.Task[None] | None = None
         self.tmp_dir: Path | None = None
@@ -296,7 +315,7 @@ class PreviewManager:
             "log_tail": "\n".join(self.log_lines[-60:]),
         }
 
-    async def stop(self) -> dict[str, Any]:
+    async def _stop_unlocked(self) -> dict[str, Any]:
         if self.task is not None and not self.task.done():
             self.task.cancel()
             try:
@@ -323,37 +342,43 @@ class PreviewManager:
         self.error = None
         return self.snapshot()
 
+    async def stop(self) -> dict[str, Any]:
+        async with self._lock:
+            return await self._stop_unlocked()
+
     async def start(self, req: PreviewStartRequest) -> dict[str, Any]:
-        await self.stop()
+        async with self._lock:
+            await self._stop_unlocked()
 
-        image_src = Path(req.image_path)
-        if not image_src.is_file():
-            self.status = "error"
-            self.stage = "error"
-            self.progress_pct = 100
-            self.error = f"Image file not found: {req.image_path}"
-            return self.snapshot()
+            image_src = Path(req.image_path)
+            if not image_src.is_file():
+                self.status = "error"
+                self.stage = "error"
+                self.progress_pct = 100
+                self.error = f"Image file not found: {req.image_path}"
+                return self.snapshot()
 
-        self.build_id = req.build_id
-        self.qemu_arch = req.qemu_arch
-        self.preview_port = req.preview_port
-        self.boot_duration_sec = None
-        self.error = None
-        self.log_lines = [f"[preview] Starting interactive QEMU Router Web UI on port {req.preview_port}..."]
-        self.status = "booting"
-        self.stage = "decompressing"
-        self.progress_pct = 15
-        self.tmp_dir = Path(tempfile.mkdtemp(prefix=f"forge-preview-{req.build_id[:8]}-"))
-        self.task = asyncio.create_task(self._boot_and_hold(image_src, req))
-        return self.snapshot()
-
-    async def _boot_and_hold(self, image_src: Path, req: PreviewStartRequest) -> None:
-        start_time = time.monotonic()
-        try:
-            assert self.tmp_dir is not None
+            self.build_id = req.build_id
+            self.qemu_arch = req.qemu_arch
+            self.preview_port = req.preview_port
+            self.boot_duration_sec = None
+            self.error = None
+            self.log_lines = [
+                f"[preview] Starting interactive QEMU Router Web UI on port {req.preview_port}..."
+            ]
+            self.status = "booting"
             self.stage = "decompressing"
             self.progress_pct = 15
-            work_img = await asyncio.to_thread(_prepare_working_image, image_src, self.tmp_dir)
+            self.tmp_dir = Path(tempfile.mkdtemp(prefix=f"forge-preview-{req.build_id[:8]}-"))
+            self.task = asyncio.create_task(self._boot_and_hold(image_src, req, self.tmp_dir))
+            return self.snapshot()
+
+    async def _boot_and_hold(self, image_src: Path, req: PreviewStartRequest, work_dir: Path) -> None:
+        start_time = time.monotonic()
+        try:
+            self.stage = "decompressing"
+            self.progress_pct = 15
+            work_img = await asyncio.to_thread(_prepare_working_image, image_src, work_dir)
             use_kvm = Path("/dev/kvm").exists() and req.qemu_arch == "x86_64"
             cmd = build_qemu_command(
                 work_img,
@@ -497,7 +522,7 @@ class PreviewManager:
                 self.log_lines = (self.log_lines + [line])[-120:]
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except (OSError, RuntimeError, TimeoutError, ValueError, urllib.error.URLError) as exc:
             if self.proc is not None and self.proc.returncode is None:
                 try:
                     self.proc.terminate()
@@ -510,6 +535,10 @@ class PreviewManager:
             self.progress_pct = 100
             self.error = str(exc)
             self.log_lines.append(f"[preview] Error: {exc}")
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            if self.tmp_dir == work_dir:
+                self.tmp_dir = None
 
 
 preview_manager = PreviewManager()
@@ -577,16 +606,7 @@ async def run_qemu_verification(req: QemuExecRequest) -> StreamingResponse:
             )
             return
 
-        log_fh = None
-        if req.log_path:
-            log_file = Path(req.log_path)
-            log_file.parent.mkdir(parents=True, exist_ok=True)
-            log_fh = log_file.open("w", encoding="utf-8")
-
-        def write_log(line: str) -> None:
-            if log_fh is not None:
-                log_fh.write(line + "\n")
-                log_fh.flush()
+        write_log, close_log = await asyncio.to_thread(_open_log_writer, req.log_path)
 
         checks: dict[str, dict[str, Any]] = {
             "kernel_boot": {"label": "Kernel & Rootfs Boot", "passed": False, "detail": "Pending"},
@@ -874,8 +894,7 @@ async def run_qemu_verification(req: QemuExecRequest) -> StreamingResponse:
                     await asyncio.wait_for(proc.wait(), timeout=5.0)
                 except (ProcessLookupError, TimeoutError):
                     proc.kill()
-            if log_fh is not None:
-                log_fh.close()
+            close_log()
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     return StreamingResponse(event_stream(), media_type="application/x-ndjson")

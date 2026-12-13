@@ -57,3 +57,16 @@ def test_parse_asu_package_json() -> None:
     index = parse_asu_package_json({"packages": {"luci": "git-25.12", "usteer": "2025.10"}})
     assert set(index.keys()) == {"luci", "usteer"}
     assert index["luci"].version == "git-25.12"
+
+
+def test_parse_opkg_preserves_libc_prefixed_dependencies() -> None:
+    stanza = """\
+Package: curl
+Version: 8.11.0-r1
+Depends: libc, libcurl4 (>= 8.11.0), libcap, ca-bundle
+Installed-Size: 286720
+"""
+    index = parse_opkg_packages(stanza)
+    assert "libcurl4" in index["curl"].depends
+    assert "libcap" in index["curl"].depends
+    assert "ca-bundle" in index["curl"].depends

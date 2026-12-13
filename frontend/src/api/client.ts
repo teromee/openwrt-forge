@@ -283,11 +283,7 @@ export function listFleetEvents(opts?: {
   return apiJson<AdoptionEventRecord[]>(`/api/v1/fleet/events${qs}`);
 }
 
-export function createBuild(
-  draft: BuilderDraftState,
-  mode: BuildMode,
-  selectedImageTypes: string[] = ["sysupgrade", "squashfs"]
-): Promise<FirmwareBuild> {
+export function getEffectiveAddPackages(draft: BuilderDraftState): string[] {
   const effectiveAdds = [...draft.addPackages];
   if (
     (draft.role === "mesh_node" || draft.role === "mesh_router") &&
@@ -296,6 +292,15 @@ export function createBuild(
     if (!effectiveAdds.includes("kmod-batman-adv")) effectiveAdds.push("kmod-batman-adv");
     if (!effectiveAdds.includes("batctl-full")) effectiveAdds.push("batctl-full");
   }
+  return effectiveAdds;
+}
+
+export function createBuild(
+  draft: BuilderDraftState,
+  mode: BuildMode,
+  selectedImageTypes: string[] = ["sysupgrade", "squashfs"]
+): Promise<FirmwareBuild> {
+  const effectiveAdds = getEffectiveAddPackages(draft);
 
   return apiJson<FirmwareBuild>("/api/v1/builds", {
     method: "POST",

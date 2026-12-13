@@ -15,6 +15,10 @@ log_msg() {
     logger -t forge-agent "$1" 2>/dev/null || echo "[forge-agent] $1"
 }
 
+json_esc() {
+    printf '%s' "$1" | tr -d '\r\n\000' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
 http_post_json() {
     url="$1"
     payload="$2"
@@ -96,11 +100,15 @@ pull_and_apply_config() {
     cfg_sha=$(printf '%s' "$cfg_json" | jsonfilter -e '@.sha256' 2>/dev/null)
     printf '%s' "$cfg_json" | jsonfilter -e '@.uci_batch' > /tmp/forge.batch 2>/dev/null || return 1
 
+    ver_num="${cfg_ver:-$desired}"
+    case "$ver_num" in ''|*[!0-9]*) ver_num=0 ;; esac
+    safe_dev=$(json_esc "$dev_id")
+
     if [ -n "$cfg_sha" ] && command -v sha256sum >/dev/null 2>&1; then
         actual_sha=$(sha256sum /tmp/forge.batch | awk '{print $1}')
         if [ "$actual_sha" != "$cfg_sha" ]; then
             log_msg "Config SHA-256 mismatch; aborting apply"
-            ack_p=$(printf '{"device_id":"%s","config_version_applied":%s,"status":"error","error_detail":"SHA-256 mismatch"}' "$dev_id" "${cfg_ver:-$desired}")
+            ack_p=$(printf '{"device_id":"%s","config_version_applied":%s,"status":"error","error_detail":"SHA-256 mismatch"}' "$safe_dev" "$ver_num")
             http_post_json "${ctrl_url}/api/v1/agent/ack" "$ack_p" "$secret" >/dev/null 2>&1 || true
             return 1
         fi
@@ -111,16 +119,16 @@ pull_and_apply_config() {
     rm -f /tmp/forge.batch
 
     if [ "$rc" -eq 0 ]; then
-        uci set forge.main.config_version_applied="${cfg_ver:-$desired}"
+        uci set forge.main.config_version_applied="$ver_num"
         uci commit forge
-        ack_p=$(printf '{"device_id":"%s","config_version_applied":%s,"status":"ok"}' "$dev_id" "${cfg_ver:-$desired}")
+        ack_p=$(printf '{"device_id":"%s","config_version_applied":%s,"status":"ok"}' "$safe_dev" "$ver_num")
         http_post_json "${ctrl_url}/api/v1/agent/ack" "$ack_p" "$secret" >/dev/null 2>&1 || true
-        log_msg "Applied config v${cfg_ver:-$desired}"
+        log_msg "Applied config v${ver_num}"
     elif [ "$rc" -eq 2 ]; then
-        ack_p=$(printf '{"device_id":"%s","config_version_applied":%s,"status":"rolled_back","error_detail":"Controller unreachable after apply; rolled back /etc/config"}' "$dev_id" "${cfg_ver:-$desired}")
+        ack_p=$(printf '{"device_id":"%s","config_version_applied":%s,"status":"rolled_back","error_detail":"Controller unreachable after apply; rolled back /etc/config"}' "$safe_dev" "$ver_num")
         http_post_json "${ctrl_url}/api/v1/agent/ack" "$ack_p" "$secret" >/dev/null 2>&1 || true
     else
-        ack_p=$(printf '{"device_id":"%s","config_version_applied":%s,"status":"error","error_detail":"uci batch apply failed"}' "$dev_id" "${cfg_ver:-$desired}")
+        ack_p=$(printf '{"device_id":"%s","config_version_applied":%s,"status":"error","error_detail":"uci batch apply failed"}' "$safe_dev" "$ver_num")
         http_post_json "${ctrl_url}/api/v1/agent/ack" "$ack_p" "$secret" >/dev/null 2>&1 || true
     fi
 }
@@ -145,11 +153,15 @@ send_inform() {
     uptime_s=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
     mem_kb=$(awk '/MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
 
+    case "$applied" in ''|*[!0-9]*) applied=0 ;; esac
+    case "$uptime_s" in ''|*[!0-9]*) uptime_s=0 ;; esac
+    case "$mem_kb" in ''|*[!0-9]*) mem_kb=0 ;; esac
+
     test_bool="false"
     [ "$TEST_MODE" -eq 1 ] && test_bool="true"
 
     payload=$(printf '{"mac_address":"%s","hostname":"%s","site_id":"%s","role":"%s","board_name":"%s","model":"%s","openwrt_version":"%s","ip_address":"%s","enrollment_token":"%s","config_version_applied":%s,"test_mode":%s,"telemetry":{"uptime_sec":%s,"mem_available_kb":%s}}' \
-        "$mac" "$host" "$site_id" "$role" "$board" "$model" "$ver" "$ip_addr" "$token" "$applied" "$test_bool" "$uptime_s" "$mem_kb")
+        "$(json_esc "$mac")" "$(json_esc "$host")" "$(json_esc "$site_id")" "$(json_esc "$role")" "$(json_esc "$board")" "$(json_esc "$model")" "$(json_esc "$ver")" "$(json_esc "$ip_addr")" "$(json_esc "$token")" "$applied" "$test_bool" "$uptime_s" "$mem_kb")
 
     resp=$(http_post_json "${ctrl_url}/api/v1/agent/inform" "$payload" "$secret") || return 1
 

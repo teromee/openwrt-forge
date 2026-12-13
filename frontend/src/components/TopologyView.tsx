@@ -14,6 +14,7 @@ import {
 import { useCallback, useEffect, useState } from "react";
 import { adoptDevice, getFleetTopology, pushDeviceConfig, updateDevice } from "../api/client";
 import type { ConfigTemplate, FleetTopology, TopologyNode } from "../types/forge";
+import { copyToClipboard } from "../utils/clipboard";
 
 interface Props {
   templates: ConfigTemplate[];
@@ -92,6 +93,7 @@ export function TopologyView({ templates, onFleetChanged }: Props) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const loadTopology = useCallback(() => {
@@ -114,9 +116,12 @@ export function TopologyView({ templates, onFleetChanged }: Props) {
   }, [loadTopology]);
 
   function copyText(key: string, text: string) {
-    navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(null), 1500);
+    void copyToClipboard(text).then((ok) => {
+      if (ok) {
+        setCopiedKey(key);
+        window.setTimeout(() => setCopiedKey(null), 1500);
+      }
+    });
   }
 
   const nodes = topology?.nodes ?? [];
@@ -427,6 +432,7 @@ export function TopologyView({ templates, onFleetChanged }: Props) {
                   disabled={actionBusy}
                   onChange={async (e) => {
                     setActionBusy(true);
+                    setActionError(null);
                     try {
                       await updateDevice(selectedNode.id, {
                         template_id: e.target.value || null,
@@ -434,6 +440,10 @@ export function TopologyView({ templates, onFleetChanged }: Props) {
                       });
                       loadTopology();
                       onFleetChanged();
+                    } catch (err) {
+                      setActionError(
+                        err instanceof Error ? err.message : "Failed to update template"
+                      );
                     } finally {
                       setActionBusy(false);
                     }
@@ -456,12 +466,17 @@ export function TopologyView({ templates, onFleetChanged }: Props) {
                     disabled={actionBusy}
                     onClick={async () => {
                       setActionBusy(true);
+                      setActionError(null);
                       try {
                         await adoptDevice(selectedNode.id, {
                           template_id: selectedNode.template_id ?? undefined,
                         });
                         loadTopology();
                         onFleetChanged();
+                      } catch (err) {
+                        setActionError(
+                          err instanceof Error ? err.message : "Failed to adopt node"
+                        );
                       } finally {
                         setActionBusy(false);
                       }
@@ -476,10 +491,15 @@ export function TopologyView({ templates, onFleetChanged }: Props) {
                   disabled={actionBusy}
                   onClick={async () => {
                     setActionBusy(true);
+                    setActionError(null);
                     try {
                       await pushDeviceConfig(selectedNode.id);
                       loadTopology();
                       onFleetChanged();
+                    } catch (err) {
+                      setActionError(
+                        err instanceof Error ? err.message : "Failed to push config"
+                      );
                     } finally {
                       setActionBusy(false);
                     }
@@ -489,6 +509,7 @@ export function TopologyView({ templates, onFleetChanged }: Props) {
                   <Send className="h-3.5 w-3.5" /> Push Config
                 </button>
               </div>
+              {actionError && <p className="text-[11px] text-rose-400">{actionError}</p>}
             </div>
           )}
         </div>

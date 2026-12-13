@@ -57,7 +57,7 @@ def generate_uci(payload: UciGenerateRequest) -> UciGenerateResponse:
     try:
         return generator.generate(payload)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/builds", response_model=FirmwareBuildRead, status_code=status.HTTP_201_CREATED)
@@ -75,7 +75,7 @@ def create_build(
             detail={"message": str(exc), "conflict_report": exc.conflict_report},
         ) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if payload.engine == BuildEngine.ASU:
         if payload.run_qemu_preflight:

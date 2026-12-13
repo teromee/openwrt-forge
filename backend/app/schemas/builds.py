@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.enums import BuildEngine, BuildMode, BuildStatus, DeviceRole
+
+_RADIO_NAME_RE = re.compile(r"^[a-zA-Z0-9_]+$")
+_ADMIN_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_SERVICE_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+_HEREDOC_DELIMITERS = {"EOF_SSH", "EOF_FORGE_CFG", "EOF_FORGE_AGENT", "EOF_FORGE_INIT"}
 
 
 class VlanEntry(BaseModel):
@@ -33,12 +39,28 @@ class WirelessSsidConfig(BaseModel):
     isolate: bool = False
     fast_roaming: bool = True
 
+    @field_validator("radio")
+    @classmethod
+    def _validate_radio(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not _RADIO_NAME_RE.match(cleaned):
+            raise ValueError("Radio identifier must match ^[a-zA-Z0-9_]+$ (e.g. radio0).")
+        return cleaned
+
 
 class MeshConfig(BaseModel):
     radio: str = "radio1"
     mesh_id: str = "forge-mesh"
     mesh_key: str = ""
     use_batman_adv: bool = False
+
+    @field_validator("radio")
+    @classmethod
+    def _validate_radio(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not _RADIO_NAME_RE.match(cleaned):
+            raise ValueError("Radio identifier must match ^[a-zA-Z0-9_]+$ (e.g. radio1).")
+        return cleaned
 
 
 class AdoptionBindingConfig(BaseModel):
@@ -68,6 +90,41 @@ class UciGenerateRequest(BaseModel):
     admin_password: str = ""
     ssh_authorized_key: str = ""
     disabled_services: list[str] | None = None
+
+    @field_validator("admin_username")
+    @classmethod
+    def _validate_admin_username(cls, v: str) -> str:
+        cleaned = v.strip() or "root"
+        if not _ADMIN_USER_RE.match(cleaned):
+            raise ValueError(
+                "admin_username must match POSIX username format ^[a-z_][a-z0-9_-]{0,31}$."
+            )
+        return cleaned
+
+    @field_validator("ssh_authorized_key")
+    @classmethod
+    def _validate_ssh_key(cls, v: str) -> str:
+        if "\x00" in v:
+            raise ValueError("Null bytes are not permitted in ssh_authorized_key.")
+        for line in v.splitlines():
+            if line.strip() in _HEREDOC_DELIMITERS:
+                raise ValueError("Reserved heredoc delimiter is not permitted in ssh_authorized_key.")
+        return v
+
+    @field_validator("disabled_services")
+    @classmethod
+    def _validate_disabled_services(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        cleaned_list: list[str] = []
+        for svc in v:
+            s = svc.strip()
+            if not s:
+                continue
+            if not _SERVICE_NAME_RE.match(s):
+                raise ValueError(f"Invalid init.d service name: {svc!r}")
+            cleaned_list.append(s)
+        return cleaned_list
 
 
 class UciGenerateResponse(BaseModel):

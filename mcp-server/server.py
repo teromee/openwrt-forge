@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -15,11 +16,18 @@ MCP_HOST = os.environ.get("MCP_HOST", "0.0.0.0")
 MCP_PORT = int(os.environ.get("MCP_PORT", "8002"))
 
 _DANGEROUS_FLASH_RE = re.compile(
-    r"\b(nand\s+(erase|write)|sf\s+(erase|write)|mtd\s+(erase|write)|sysupgrade|dd\s+.*of=/dev/mtd)\b",
+    r"(\b(nand|sf|mtd)\s+(erase|write|unlock)\b"
+    r"|\b(sysupgrade|firstboot|jffs2reset|ubiformat|fw_setenv)\b"
+    r"|\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(?:\s|$)"
+    r"|/dev/(mtd|ubi|mmcblk|sd[a-z]))",
     re.IGNORECASE,
 )
 
 mcp = FastMCP("openwrt-forge", host=MCP_HOST, port=MCP_PORT)
+
+
+def _q(segment: str) -> str:
+    return quote(str(segment).strip(), safe="")
 
 
 async def _api_request(
@@ -100,10 +108,12 @@ async def list_openwrt_versions_and_profiles(
     releases = await _api_request("GET", "/api/v1/asu/releases")
     result: dict[str, Any] = {"releases": releases}
     if version and target:
+        parts = [p for p in target.strip().strip("/").split("/", 1) if p]
+        target_name = parts[0]
+        subtarget_name = parts[1] if len(parts) > 1 else "generic"
         result["target_profiles"] = await _api_request(
             "GET",
-            "/api/v1/asu/profiles",
-            params={"version": version, "target": target},
+            f"/api/v1/asu/profiles/{_q(version)}/{_q(target_name)}/{_q(subtarget_name)}",
         )
     return result
 
@@ -231,11 +241,11 @@ async def build_firmware_image(
 
     build_id = created["id"]
     for _ in range(120):
-        current = await _api_request("GET", f"/api/v1/builds/{build_id}")
+        current = await _api_request("GET", f"/api/v1/builds/{_q(build_id)}")
         if current.get("status") in ("succeeded", "failed"):
             return current
         await asyncio.sleep(2.0)
-    return await _api_request("GET", f"/api/v1/builds/{build_id}")
+    return await _api_request("GET", f"/api/v1/builds/{_q(build_id)}")
 
 
 # ---------------------------------------------------------------------------
@@ -254,17 +264,17 @@ async def run_qemu_verification(
     body: dict[str, Any] = {"qemu_arch": "aarch64" if arch == "aarch64" else "x86_64"}
     if run_adoption_check is not None:
         body["run_adoption_check"] = run_adoption_check
-    run = await _api_request("POST", f"/api/v1/builds/{build_id}/qemu-verify", json_body=body)
+    run = await _api_request("POST", f"/api/v1/builds/{_q(build_id)}/qemu-verify", json_body=body)
     if not wait:
         return run
 
     run_id = run["id"]
     for _ in range(120):
-        current = await _api_request("GET", f"/api/v1/qemu/runs/{run_id}")
+        current = await _api_request("GET", f"/api/v1/qemu/runs/{_q(run_id)}")
         if current.get("status") in ("passed", "failed", "timed_out", "stopped"):
             return current
         await asyncio.sleep(2.0)
-    return await _api_request("GET", f"/api/v1/qemu/runs/{run_id}")
+    return await _api_request("GET", f"/api/v1/qemu/runs/{_q(run_id)}")
 
 
 @mcp.tool()
@@ -364,7 +374,7 @@ async def controller_adopt_device(
         body["hostname"] = hostname
     if template_id:
         body["template_id"] = template_id
-    return await _api_request("POST", f"/api/v1/devices/{device_id}/adopt", json_body=body)
+    return await _api_request("POST", f"/api/v1/devices/{_q(device_id)}/adopt", json_body=body)
 
 
 @mcp.tool()
@@ -377,7 +387,7 @@ async def controller_push_config(
     body: dict[str, Any] = {"note": note}
     if template_id:
         body["template_id"] = template_id
-    return await _api_request("POST", f"/api/v1/devices/{device_id}/push-config", json_body=body)
+    return await _api_request("POST", f"/api/v1/devices/{_q(device_id)}/push-config", json_body=body)
 
 
 @mcp.tool()
@@ -402,14 +412,14 @@ async def resource_toh_stats() -> str:
 @mcp.resource("openwrt://builds/{build_id}")
 async def resource_build_details(build_id: str) -> str:
     """Full firmware build manifest, conflict report, and artifact metadata."""
-    data = await _api_request("GET", f"/api/v1/builds/{build_id}")
+    data = await _api_request("GET", f"/api/v1/builds/{_q(build_id)}")
     return json.dumps(data, indent=2)
 
 
 @mcp.resource("openwrt://qemu/{run_id}/console")
 async def resource_qemu_console(run_id: str) -> str:
     """Complete serial console transcript for a QEMU verification run."""
-    data = await _api_request("GET", f"/api/v1/qemu/runs/{run_id}/console")
+    data = await _api_request("GET", f"/api/v1/qemu/runs/{_q(run_id)}/console")
     return str(data.get("console", ""))
 
 

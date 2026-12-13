@@ -279,8 +279,15 @@ export function TemplatesPanel({ sites, templates, onRefresh }: Props) {
                       <button
                         type="button"
                         onClick={async () => {
-                          await deleteTemplate(tpl.id);
-                          onRefresh();
+                          setError(null);
+                          try {
+                            await deleteTemplate(tpl.id);
+                            onRefresh();
+                          } catch (err) {
+                            setError(
+                              err instanceof Error ? err.message : "Failed to delete template"
+                            );
+                          }
                         }}
                         className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
                         title="Delete template"

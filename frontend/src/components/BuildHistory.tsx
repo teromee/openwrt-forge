@@ -2,6 +2,7 @@ import { CheckCircle2, Clock, Copy, Download, Globe, Play, RefreshCw, RotateCcw,
 import { useState } from "react";
 import { buildArtifactUrl, deleteBuild, startQemuPreview, startQemuVerify } from "../api/client";
 import type { FirmwareBuild, QemuPreviewStatus } from "../types/forge";
+import { copyToClipboard } from "../utils/clipboard";
 import { QemuConsoleModal } from "./QemuConsoleModal";
 import { QemuPreviewBanner } from "./QemuPreviewBanner";
 
@@ -19,14 +20,18 @@ export function BuildHistory({ builds, onRefresh }: Props) {
   const [previewStatus, setPreviewStatus] = useState<QemuPreviewStatus | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   async function launchFreshQemu(buildId: string) {
     setLaunchingBuildId(buildId);
+    setActionError(null);
     try {
       const run = await startQemuVerify(buildId);
       setActiveQemuBuildId(buildId);
       setActiveQemuRunId(run.id);
       onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to start QEMU verification");
     } finally {
       setLaunchingBuildId(null);
     }
@@ -34,9 +39,12 @@ export function BuildHistory({ builds, onRefresh }: Props) {
 
   async function handleLaunchWebUi(buildId: string) {
     setPreviewLaunchingId(buildId);
+    setActionError(null);
     try {
       const st = await startQemuPreview(buildId);
       setPreviewStatus(st);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to launch Router Web UI");
     } finally {
       setPreviewLaunchingId(null);
     }
@@ -44,10 +52,13 @@ export function BuildHistory({ builds, onRefresh }: Props) {
 
   async function handleDeleteBuild(buildId: string) {
     setDeletingId(buildId);
+    setActionError(null);
     try {
       await deleteBuild(buildId);
       setConfirmDeleteId(null);
       onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to delete build");
     } finally {
       setDeletingId(null);
     }
@@ -73,6 +84,12 @@ export function BuildHistory({ builds, onRefresh }: Props) {
       </div>
 
       <QemuPreviewBanner externalStatus={previewStatus} onStatusChange={setPreviewStatus} />
+
+      {actionError && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+          {actionError}
+        </div>
+      )}
 
       <div className="space-y-3">
         {builds.map((b) => {
@@ -239,7 +256,9 @@ export function BuildHistory({ builds, onRefresh }: Props) {
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => navigator.clipboard.writeText(art.sha256)}
+                          onClick={() => {
+                            void copyToClipboard(art.sha256);
+                          }}
                           className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-300 hover:bg-slate-700"
                         >
                           <Copy className="h-3 w-3" /> SHA

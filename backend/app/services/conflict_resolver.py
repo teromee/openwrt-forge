@@ -238,7 +238,18 @@ class ConflictResolver:
                 keeping.append(default_pkg)
 
         keeping_set = set(keeping)
-        removed_set = {c.removed_package for c in removing_due_to_conflict} | set(explicitly_removed)
+        already_removed = {c.removed_package for c in removing_due_to_conflict} | set(
+            explicitly_removed
+        )
+        # Honor explicit user removals always, and honor role preset removals when
+        # profile_default_packages was not supplied (e.g. direct API / MCP calls).
+        fallback_removes = effective_explicit_removes if not defaults else user_removes
+        for rem_pkg in fallback_removes:
+            if rem_pkg and rem_pkg not in already_removed and rem_pkg not in keeping_set:
+                explicitly_removed.append(rem_pkg)
+                already_removed.add(rem_pkg)
+
+        removed_set = already_removed
 
         # Step 3: Determine newly added packages (excluding anything already kept)
         adding = [p for p in effective_requested if p not in keeping_set]

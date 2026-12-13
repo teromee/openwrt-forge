@@ -11,6 +11,14 @@ import httpx
 from app.services.pkg_index import detect_package_manager
 
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_path_segment(label: str, value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or ".." in cleaned or not _SAFE_SEGMENT_RE.match(cleaned):
+        raise ValueError(f"Invalid ASU {label} segment: {value!r}")
+    return cleaned
 
 FALLBACK_RELEASE_BRANCHES: list[dict[str, Any]] = [
     {
@@ -152,17 +160,49 @@ class AsuMetadataService:
         subtarget: str,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        safe_ver = version.replace("/", "_")
-        cache_file = self.cache_dir / "profiles" / safe_ver / f"{target}_{subtarget}.json"
+        safe_ver = _validate_path_segment("version", version)
+        safe_target = _validate_path_segment("target", target)
+        safe_subtarget = _validate_path_segment("subtarget", subtarget)
+        cache_file = self.cache_dir / "profiles" / safe_ver / f"{safe_target}_{safe_subtarget}.json"
         cached = self._read_cache(cache_file, force_refresh)
         if cached is not None:
             return cached
 
-        url = f"{self.base_url}/json/v1/releases/{version}/targets/{target}/{subtarget}/profiles.json"
+        rel_path = (
+            f"snapshots/targets/{safe_target}/{safe_subtarget}/profiles.json"
+            if safe_ver.upper() == "SNAPSHOT"
+            else f"releases/{safe_ver}/targets/{safe_target}/{safe_subtarget}/profiles.json"
+        )
+        cached_overview = self._read_cache(self.cache_dir / "overview.json", False)
+        upstream_url = (
+            str(cached_overview.get("upstream_url", "")).rstrip("/")
+            if isinstance(cached_overview, dict)
+            else ""
+        )
+
+        candidate_urls: list[str] = []
+        if upstream_url:
+            candidate_urls.append(f"{upstream_url}/{rel_path}")
+        elif "sysupgrade.openwrt.org" in self.base_url:
+            candidate_urls.append(f"https://downloads.openwrt.org/{rel_path}")
+        candidate_urls.append(f"{self.base_url}/json/v1/{rel_path}")
+
+        data: dict[str, Any] | None = None
+        last_resp: httpx.Response | None = None
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            data = response.json()
+            for url in dict.fromkeys(candidate_urls):
+                response = await client.get(url)
+                last_resp = response
+                if response.status_code == 404 and url != candidate_urls[-1]:
+                    continue
+                response.raise_for_status()
+                data = response.json()
+                break
+
+        if data is None:
+            assert last_resp is not None
+            last_resp.raise_for_status()
+            raise RuntimeError("Failed to fetch target profiles.")
 
         self._write_cache(cache_file, data)
         return data

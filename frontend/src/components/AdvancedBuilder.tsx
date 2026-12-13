@@ -12,7 +12,13 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { createBuild, generateUci, getAsuReleases, resolvePackages } from "../api/client";
+import {
+  createBuild,
+  generateUci,
+  getAsuReleases,
+  getEffectiveAddPackages,
+  resolvePackages,
+} from "../api/client";
 import {
   WIFI_SECURITY_OPTIONS,
   type BuildEngine,
@@ -108,7 +114,7 @@ export function AdvancedBuilder({
       profile: draft.profile,
       role: draft.role,
       profile_default_packages: draft.profileDefaultPackages,
-      add_packages: draft.addPackages,
+      add_packages: getEffectiveAddPackages(draft),
       remove_packages: draft.removePackages,
       device_flash_mb: draft.deviceFlashMb,
       diff_packages: true,
@@ -133,6 +139,7 @@ export function AdvancedBuilder({
     draft.addPackages,
     draft.removePackages,
     draft.deviceFlashMb,
+    draft.useBatmanAdv,
   ]);
 
   function addPackage(pkg: string) {
@@ -188,9 +195,12 @@ export function AdvancedBuilder({
 
   async function handleRefreshUci() {
     setUciLoading(true);
+    setError(null);
     try {
       const res = await generateUci(draft);
       setDraft((prev) => ({ ...prev, customUciDefaults: res.script }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to generate UCI defaults script");
     } finally {
       setUciLoading(false);
     }

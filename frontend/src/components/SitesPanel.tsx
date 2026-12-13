@@ -32,6 +32,7 @@ import type {
   Site,
   SiteCreateResponse,
 } from "../types/forge";
+import { copyToClipboard } from "../utils/clipboard";
 import { TemplatesPanel } from "./TemplatesPanel";
 
 interface Props {
@@ -133,9 +134,14 @@ export function SitesPanel({
   }
 
   async function handleDelete(siteId: string) {
-    await deleteSite(siteId);
-    if (editingId === siteId) setEditingId(null);
-    onRefresh();
+    setError(null);
+    try {
+      await deleteSite(siteId);
+      if (editingId === siteId) setEditingId(null);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete site");
+    }
   }
 
   return (
@@ -246,7 +252,9 @@ export function SitesPanel({
                   </code>
                   <button
                     type="button"
-                    onClick={() => navigator.clipboard.writeText(revealedToken.enrollment_token)}
+                    onClick={() => {
+                      void copyToClipboard(revealedToken.enrollment_token);
+                    }}
                     className="inline-flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1.5 text-slate-200 hover:bg-slate-700"
                   >
                     <Copy className="h-3.5 w-3.5" />
@@ -471,12 +479,17 @@ export function SitesPanel({
                           disabled={busyDeviceId === dev.id}
                           onChange={async (e) => {
                             setBusyDeviceId(dev.id);
+                            setError(null);
                             try {
                               await updateDevice(dev.id, {
                                 template_id: e.target.value || null,
                                 clear_template: !e.target.value,
                               });
                               onRefresh();
+                            } catch (err) {
+                              setError(
+                                err instanceof Error ? err.message : "Failed to assign template"
+                              );
                             } finally {
                               setBusyDeviceId(null);
                             }
@@ -512,11 +525,16 @@ export function SitesPanel({
                             disabled={busyDeviceId === dev.id}
                             onClick={async () => {
                               setBusyDeviceId(dev.id);
+                              setError(null);
                               try {
                                 await adoptDevice(dev.id, {
                                   template_id: dev.template_id ?? undefined,
                                 });
                                 onRefresh();
+                              } catch (err) {
+                                setError(
+                                  err instanceof Error ? err.message : "Failed to adopt device"
+                                );
                               } finally {
                                 setBusyDeviceId(null);
                               }
@@ -531,9 +549,14 @@ export function SitesPanel({
                             disabled={busyDeviceId === dev.id}
                             onClick={async () => {
                               setBusyDeviceId(dev.id);
+                              setError(null);
                               try {
                                 await pushDeviceConfig(dev.id);
                                 onRefresh();
+                              } catch (err) {
+                                setError(
+                                  err instanceof Error ? err.message : "Failed to push config"
+                                );
                               } finally {
                                 setBusyDeviceId(null);
                               }
@@ -546,8 +569,15 @@ export function SitesPanel({
                         <button
                           type="button"
                           onClick={async () => {
-                            await deleteDevice(dev.id);
-                            onRefresh();
+                            setError(null);
+                            try {
+                              await deleteDevice(dev.id);
+                              onRefresh();
+                            } catch (err) {
+                              setError(
+                                err instanceof Error ? err.message : "Failed to delete device"
+                              );
+                            }
                           }}
                           className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
                           title="Forget device"

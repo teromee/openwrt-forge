@@ -201,6 +201,23 @@ def test_phase4_fleet_controller_templates_config_rollback_and_topology(tmp_path
             events = client.get("/api/v1/fleet/events", params={"site_id": site_id}).json()
             event_types = {e["event_type"] for e in events}
             assert {"device_discovered", "adoption_approved", "config_pulled", "config_applied", "template_updated", "config_rollback"}.issubset(event_types)
+
+            # 13. Uplink validation rejects self-uplink (422) and missing uplink (404)
+            self_uplink = client.patch(
+                f"/api/v1/devices/{ap_id}",
+                json={"uplink_device_id": ap_id},
+            )
+            assert self_uplink.status_code == 422
+
+            missing_uplink = client.patch(
+                f"/api/v1/devices/{ap_id}",
+                json={"uplink_device_id": "nonexistent-device-id"},
+            )
+            assert missing_uplink.status_code == 404
+
+            # 14. ASU profile segment validation blocks path traversal / invalid characters
+            bad_profile = client.get("/api/v1/asu/profiles/25.12..6/x86/64")
+            assert bad_profile.status_code == 422
     finally:
         app.dependency_overrides.clear()
         engine.dispose()

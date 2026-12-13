@@ -26,6 +26,7 @@ import {
   stopQemuRun,
 } from "../api/client";
 import type { QemuCheckItem, QemuPreviewStatus, QemuRun } from "../types/forge";
+import { copyToClipboard } from "../utils/clipboard";
 import { QemuPreviewBanner } from "./QemuPreviewBanner";
 
 interface Props {
@@ -283,20 +284,20 @@ export function QemuConsoleModal({ runId, buildId, onRunStarted, onClose }: Prop
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
-          <div className="flex items-center gap-2.5">
-            <Terminal className="h-5 w-5 text-indigo-400" />
-            <div>
-              <h3 className="text-base font-semibold text-slate-100">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Terminal className="h-5 w-5 shrink-0 text-indigo-400" />
+            <div className="min-w-0">
+              <h3 className="truncate text-base font-semibold text-slate-100">
                 QEMU Generic Boot Verification
               </h3>
-              <p className="font-mono text-[11px] text-slate-400">
+              <p className="truncate font-mono text-[11px] text-slate-400">
                 Run {runId.slice(0, 8)} • Target: {run?.qemu_target ?? "x86/64"}
                 {run?.boot_duration_sec ? ` • Booted in ${run.boot_duration_sec}s` : ""}
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
             {effectiveBuildId && (
               <>
                 <button
@@ -354,7 +355,7 @@ export function QemuConsoleModal({ runId, buildId, onRunStarted, onClose }: Prop
               type="button"
               onClick={onClose}
               aria-label="Close QEMU console"
-              className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              className="shrink-0 rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
             >
               <X className="h-4 w-4" />
             </button>
@@ -449,7 +450,9 @@ export function QemuConsoleModal({ runId, buildId, onRunStarted, onClose }: Prop
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => navigator.clipboard.writeText(consoleLines.join("\n"))}
+                onClick={() => {
+                  void copyToClipboard(consoleLines.join("\n"));
+                }}
                 className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-700"
               >
                 <Copy className="h-3 w-3" /> Copy Log

@@ -117,5 +117,7 @@ async def get_asu_profiles(
             subtarget=subtarget,
             force_refresh=force_refresh,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Failed to fetch ASU profiles: {exc}") from exc

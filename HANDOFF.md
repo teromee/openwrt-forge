@@ -1,163 +1,409 @@
-# OpenWrt Forge & Fleet Controller — Project Handoff for Claude Opus 5.5
+# OpenWrt Forge & Fleet Controller — Architecture & Schema Design
 
-**Workspace**: `C:\Users\mickel\.gemini\antigravity\scratch\openwrt-forge`  
-**Architecture & Design Spec**: `C:\Users\mickel\.gemini\antigravity\brain\9e60d17d-4990-487b-9608-f215a9725a5e\architecture_and_schema_design.md`  
-**Host OS**: Windows (Docker Desktop / WSL2 Linux containers)
+> **Document Purpose**: Authoritative architecture, database schema, wire-protocol, conflict resolution, QEMU/HIL verification, and MCP interface specification for **OpenWrt Forge & Fleet Controller**. Reflects the implemented & verified Phases 1–4 production stack alongside the engineered specifications for Phase 3B (UART/TFTP Hardware-in-the-Loop) and Phase 5 (Local Docker ImageBuilder & Custom Router UI).
 
 ---
 
-## 1. Executive Summary & Phase Status
+## 1. System Overview & Architectural Decisions
 
-**OpenWrt Forge & Fleet Controller** is a locally hosted Docker Compose application that combines:
-1. A **Dual-Mode OpenWrt Firmware Builder** (a guarded 5-Step Simple Wizard for `router`, `dumb_ap`, `smart_ap`, `mesh_node`, and `mesh_router` + a bidirectional Advanced Mode with full dropdowns, individual package/exclusion selection, custom `/etc/uci-defaults` editor, and a deterministic 3-Bucket Conflict Resolution Engine supporting both `apk` on 25.12+ and `opkg` on 24.10).
-2. A **UniFi-like Fleet Adoption & Management Controller** (`forge-agent` baked into `/etc/uci-defaults/99-forge-bootstrap`, Sites CRUD, reusable Config Templates, live adoption workflow, 45s connectivity-watchdog config rollback, audit event feed, and interactive SVG Network Topology).
-3. **Tiered Pre-Flight Verification**: Tier 1 **Docker QEMU** (`qemu-system-x86_64` / `qemu-system-aarch64` with 6-point serial verification, WebSocket console viewer, and live interactive Router LuCI Web UI preview on `http://localhost:8085`).
-4. A standalone **FastMCP Server** (`mcp-server/`, `mcp>=1.2.0,<2`) exposing 16 tools and 5 resources over both Streamable HTTP (`http://localhost:8002/mcp`) and `stdio`.
+**OpenWrt Forge & Fleet Controller** integrates four subsystems into a cohesive, locally hosted Docker Compose platform:
 
-### Milestone Progress
+1. **Dual-Mode OpenWrt Firmware Builder**: A guarded **5-Step Simple Wizard** for five network roles (`router`, `dumb_ap`, `smart_ap`, `mesh_node`, `mesh_router`) paired with a bidirectional **Advanced Builder** and a deterministic **3-Bucket Conflict Resolution Engine** supporting both `apk` (OpenWrt 25.12+ / SNAPSHOT) and `opkg` (OpenWrt 24.10).
+2. **UniFi-Style Fleet Adoption & Provisioning Controller**: Manages sites, enrollment tokens, reusable UCI **Config Templates**, device adoption, hierarchical topology mapping, and safe configuration rollouts with a **45-second connectivity rollback watchdog** via a zero-dependency POSIX `/bin/sh` agent (`forge-agent`).
+3. **Tiered Pre-Flight Verification (Docker QEMU + Hardware-in-the-Loop)**:
+   - **Tier 1 (Implemented)**: Headless `qemu-system-x86_64` / `qemu-system-aarch64` container executing a 6-point serial verification suite against cached shadow builds and exposing the emulated router's live OpenWrt LuCI Web UI on host port `:8085`.
+   - **Tier 2 (Phase 3B Designed / Schema Ready)**: Host-native `hil-bridge` (`pyserial` + UDP TFTP) driving physical MediaTek Filogic boards (e.g., Cudy WR3000S v1 / RE3000) over 3.3V TTL UART in unbrickable RAM-only `initramfs` mode (`tftpboot` + `bootm`).
+4. **Model Context Protocol (MCP) Server**: Standalone FastMCP service (`mcp>=1.2.0,<2`) exposing 16 tools and 5 resources over Streamable HTTP (`:8002/mcp`) and `stdio` for AI-driven hardware intake, firmware builds, pre-flight verification, and fleet management.
 
-| Phase | Scope | Status | Verification State |
-| :--- | :--- | :--- | :--- |
-| **Phase 1** | Monorepo scaffold, SQLite/SQLAlchemy 2.0 (8 tables) + Alembic (`0001`, `0002`), ToH sync/seed cache, ASU release/profile sync, `apk`/`opkg` index parser, Conflict Resolution Engine | **Complete** | Automated tests passing (`44/44` total suite) |
-| **Phase 2** | ASU build orchestrator, `/etc/uci-defaults/99-forge-bootstrap` Jinja generator, React + Tailwind v4 Dual-Mode UI (Simple 5-Step + Advanced Mode), Sites CRUD, Build History | **Complete** | Verified end-to-end with real OpenWrt ASU builds |
-| **Phase 3A** | Docker `qemu-runner`, shadow `x86/64` & `armsr/armv8` builds, 6-point verification suite, WebSocket live console, `Run QEMU` / `Re-run QEMU` / `Stop QEMU` / collapsible console, build-linked shadow caching, live Router LuCI Web UI (`:8085`) | **Complete** | Live-verified in Chromium (`http://localhost:3000` & `http://localhost:8085`) + pytest |
-| **Phase 3B** | Windows host-native `hil-bridge` (`pyserial` + UDP TFTP + optional power relay) for physical **MediaTek Filogic** routers (**Cudy WR3000S v1 / RE3000** 3.3V TTL UART + LAN, 9-point RAM-only `initramfs` checks) | **On Hold** | Explicitly paused by user until their 3.3V USB-to-TTL adapter arrives from Amazon; DB models (`hil_benches`, `hil_runs`) & MCP stub tools already exist |
-| **Phase 4** | Upgraded POSIX `forge-agent.sh` (config pull + SHA-256 + 45s safe rollback + `/api/v1/agent/ack`), Config Templates CRUD, Device push-config & audit feed, live QEMU preview check-in (`10.0.2.2:8000`), interactive SVG `TopologyView`, FastMCP server (`:8002`) | **Complete** | Live-verified in Chromium (live QEMU router check-in, adopt, template/config push, SVG topology) + FastMCP live HTTP check |
-| **Phase 5** | Local Docker `openwrt/imagebuilder` fallback engine (`local_imagebuilder`) for offline / `FILES=` overlays + custom on-router OpenWrt UI (`luci-theme-forge` / `luci-app-forge`) | **Next Up** | Not started yet (`BuildEngine.LOCAL_IMAGEBUILDER` UI option currently stores an informative placeholder note) |
+### Key Architectural Decisions
 
----
+| Dimension | Decision | Rationale |
+| :--- | :--- | :--- |
+| **Controller Model** | Custom FastAPI Fleet Controller + POSIX `/bin/sh` `forge-agent` | Zero Python/Node runtime footprint on constrained 8–16 MB flash routers; fits comfortably inside OpenWrt ASU's 20 KB `defaults` limit while supporting cryptographic SHA-256 batch verification and 45s auto-rollback. |
+| **Firmware Build Engine** | **Hybrid**: OpenWrt ASU API v1 (active primary) + Local Docker `openwrt/imagebuilder` (Phase 5 fallback) | Fast cloud builds via `sysupgrade.openwrt.org/api/v1/build` with `/etc/uci-defaults` injection; local ImageBuilder reserved for air-gapped builds, large `FILES=` rootfs overlays, and custom `.apk`/`.ipk` UI packages. |
+| **Package Manager Compatibility** | Dual `apk` (OpenWrt 25.12+ / SNAPSHOT) & `opkg` (OpenWrt 24.10 and older) | Automatically switches index parsers (`APKINDEX` `!pkg` negative dependencies vs `Packages` `Conflicts:`) and serial package audit commands (`apk info` vs `opkg list-installed`). |
+| **Tier 1 QEMU Emulation** | Dedicated Linux `qemu-runner` container (`x86/64` & `armsr/armv8` shadow images) + `socat` SLIRP bridge | Runs cross-platform on Windows/macOS (TCG) and Linux (`/dev/kvm` auto-detected). Strips SoC-only kmods/firmware transparently, caches shadow images per build, and forwards guest `10.0.2.2:8000` to `api:8000`. |
+| **Tier 2 Physical HIL (Phase 3B)** | Host-native `hil-bridge` (`pyserial` `115200 8N1` + UDP TFTP `:69`) | Avoids Windows Docker Desktop / WSL2 COM-port passthrough friction and tests physical `mt7915e`/`mt7981` Wi-Fi 6 radios and DSA switch VLANs purely in RAM (`initramfs`) with zero flash wear. |
+| **Persistence Layer** | SQLite in WAL mode (`synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`) + shared `/data` volume | Zero-ops single-volume persistence supporting concurrent async FastAPI readers, background build/QEMU orchestrators, and Alembic migrations. |
 
-## 2. Running Docker Compose Stack
+### High-Level System Architecture
 
-All 4 containers are defined in `docker-compose.yml` sharing the named volume `forge_data` mounted at `/data`:
+```mermaid
+flowchart TB
+    browser["Operator Browser (:3000 Forge UI / :8085 Emulated LuCI)"]
+    agent_ai["AI Client (Claude / Antigravity / Cursor)"]
 
-| Container / Service | Host Port(s) | Internal URL | Responsibility |
-| :--- | :--- | :--- | :--- |
-| `openwrt-forge-api` (`api`) | `8000:8000` | `http://api:8000` | FastAPI backend (`app.main:app`), SQLite WAL `/data/forge.db`, WebSockets, mounts `./agent:/app/agent:ro` |
-| `openwrt-forge-web` (`web`) | `3000:80` | `http://web:80` | React + Vite + Tailwind v4 SPA served by Nginx (proxies `/api` and WS to `api:8000`) |
-| `openwrt-forge-qemu-runner` (`qemu-runner`) | `8085:8085` | `http://qemu-runner:8001` | Runs `qemu-system-x86_64` / `qemu-system-aarch64` (TCG on Windows Docker Desktop; `/dev/kvm` if present on Linux). Runs `socat` forwarder in `entrypoint.sh` (`127.0.0.1:8000 -> api:8000`) so SLIRP guests reach Forge at `http://10.0.2.2:8000`. Publishes LuCI preview on host `:8085`. |
-| `openwrt-forge-mcp` (`mcp`) | `8002:8002` | `http://mcp:8002/mcp` | FastMCP server (`server.py`) over Streamable HTTP (`:8002/mcp`) or local stdio (`docker compose exec -T mcp python server.py --stdio`). |
+    subgraph docker["Local Docker Compose Stack"]
+        web["openwrt-forge-web (React 19 + Tailwind v4 + Nginx :3000)"]
+        api["openwrt-forge-api (FastAPI + SQLAlchemy 2.0 :8000)"]
+        qemu["openwrt-forge-qemu-runner (QEMU x86_64/aarch64 + socat :8001 / :8085)"]
+        mcp["openwrt-forge-mcp (FastMCP Streamable HTTP :8002 & stdio)"]
+        ib["imagebuilder (Phase 5 Profile: Local Offline / FILES=)"]
+        data[("Shared Volume forge_data (/data: forge.db, cache, builds, qemu-logs)")]
+    end
 
-**`/data` Shared Volume Layout**:
-- `/data/forge.db` — SQLite database (`alembic/versions/0001_initial_schema.py`, `0002_site_enrollment_token.py`).
-- `/data/builds/<build_id>/` — Downloaded firmware artifacts (`<Role>_<Model>_OpenWrt-<ver>-<type>.<ext>`), `sha256sums.txt`, and cached shadow QEMU images (`qemu-shadow-{qemu_arch}.img.gz`).
-- `/data/qemu-logs/<run_id>.log` — Full serial console transcripts for QEMU runs.
-- `/data/cache/` — Local ToH cache + ASU/index caches.
-- `/data/hil-logs/` — Reserved for Phase 3B UART transcripts.
+    subgraph hil["Phase 3B: Host-Native HIL Bench (Windows / Linux)"]
+        hilbridge["hil-bridge (:8003 pyserial + TFTP 192.168.1.88)"]
+        hilboard["MediaTek Filogic DUT (Cudy WR3000S v1 / RE3000 via 3.3V UART + LAN)"]
+    end
 
----
+    subgraph upstream["Upstream OpenWrt Infrastructure"]
+        toh["OpenWrt ToH (openwrt.org/toh.json)"]
+        asu["OpenWrt ASU v1 (sysupgrade.openwrt.org)"]
+        dl["OpenWrt Downloads (downloads.openwrt.org)"]
+    end
 
-## 3. Repository & Codebase Map
+    subgraph fleet["Adopted OpenWrt Fleet"]
+        r1["Gateway / Mesh Router (forge-agent)"]
+        ap1["Dumb / Smart AP (forge-agent)"]
+        m1["Mesh Satellite Node (forge-agent)"]
+    end
 
-### `agent/` (POSIX OpenWrt Target Payload)
-- `agent/forge-agent.sh` — Lightweight POSIX `/bin/sh` agent (`curl` / `uclient-fetch`, `jsonfilter`, `uci`, `sha256sum`): informs `/api/v1/agent/inform`, pulls UCI batch from `/api/v1/agent/config/{device_id}`, verifies SHA-256, backs up `/etc/config -> /tmp/forge-backup`, applies changes, waits up to **45 seconds** for `${ctrl_url}/api/v1/health` reachability, rolls back `/etc/config` on failure, and ACKs `/api/v1/agent/ack`.
-- `agent/forge-agent.init` — OpenWrt `procd` init script (`/etc/init.d/forge-agent`).
-- `agent/99-forge-bootstrap.sh.j2` — Jinja2 template rendered into `/etc/uci-defaults/99-forge-bootstrap` (admin credentials + optional non-root `rpcd` login, SSH keys, role-specific `network`/`dhcp`/`bridge-vlan`/`batman-adv`/`wireless` UCI config, Open/WPA-PSK Legacy/WEP Legacy/WPA2/WPA3 security, disabled services, and conditional `forge-agent` enablement only when `adoption_enabled` is true).
-
-### `backend/` (FastAPI + SQLAlchemy 2.0 + Pydantic v2)
-- **Local Python venv**: `C:\Users\mickel\.gemini\antigravity\scratch\openwrt-forge\backend\.venv` (Python 3.12.8).
-- **Routers (`backend/app/routers/`)**:
-  - `health.py` — `GET /api/v1/health`
-  - `builder.py` — Role presets (`/builder/roles`), ToH search/status/incremental sync (`/toh/search`, `/toh/status`, `/toh/sync`), ASU releases & profiles (`/asu/releases`, `/asu/profiles`), package conflict resolver (`POST /builder/resolve`), UCI generator (`POST /builder/generate-uci`).
-  - `builds.py` — Firmware builds CRUD + `DELETE /api/v1/builds/{build_id}` (removes DB row, cascaded QEMU runs/logs, and disk artifacts), artifact download, WS `/ws/builds/{build_id}`.
-  - `qemu.py` — `POST /builds/{id}/qemu-verify`, `/qemu/runs/{id}`, `/qemu/runs/{id}/console`, `POST /qemu/runs/{id}/stop`, WS `/ws/qemu/{id}`, and live Router Web UI preview endpoints (`/builds/{id}/qemu-preview/start`, `/qemu/preview/status`, `/qemu/preview/stop`).
-  - `sites.py` — Sites CRUD (`/api/v1/sites`, `PATCH`, `POST /{id}/rotate-token`, `DELETE`).
-  - `controller.py` — Phase 4 Fleet Controller: agent `/agent/inform`, `/agent/config/{id}`, `/agent/ack`; devices CRUD + `/devices/{id}/adopt` + `/devices/{id}/push-config`; templates `/templates` (`PATCH` bumps template version + cascades `config_version_desired` to assigned devices); `/fleet/topology`; `/fleet/events`.
-- **Services (`backend/app/services/`)**:
-  - `conflict_resolver.py` & `pkg_index.py` — Dual `apk` / `opkg` index parser + curated mutual-exclusion rules (`wpad`, `dnsmasq`, `firewall4`/`firewall`, `batctl`, `ip`, `iw`, `tcpdump`, `luci-ssl`) returning 3 buckets + hard conflicts + flash estimate.
-  - `toh_sync.py` (+ `backend/app/data/toh_seed.json`) — Handles live OpenWrt `toh.json` dict-mapped columns + incremental ETag diff sync (reports `added` / `updated` counts) + fuzzy scoring & hardware warnings (such as late-2025 Cudy 3000-series `F50L1G41LC` SPI-NAND note).
-  - `asu_client.py` — Caches `overview.json` / `profiles.json` and parses two-tier OpenWrt release branches (`latest` + point releases).
-  - `uci_generator.py` — Strict `_safe_shquote` shell sanitizer (`\0`/`\n`/`\r` rejected), enforces 20,480-byte ASU defaults cap.
-  - `build_orchestrator.py` — ASU submission & polling, role-prefixed artifact naming (e.g., `SmartAP_WR3000S_OpenWrt-25.12.6-sysupgrade.bin`), image format filtering (`selected_image_types`), `adoption_enabled` tracking in `conflict_report_json`.
-  - `qemu_orchestrator.py` — Separates hardware-only kmods/firmware (`filtered_hw_packages_json`), reuses build-linked cached shadow images (`_find_reusable_local_image` & `find_cached_shadow_image`), coordinates `qemu-runner`, preserves `stopped` status on user abort.
-  - `config_compiler.py` — Compiles Device + `ConfigTemplate` + `Site` into deterministic `uci batch` script + SHA-256 hex digest.
-- **Database (`backend/app/db/models.py`)**: All 8 tables exist (`sites`, `config_templates`, `firmware_builds`, `qemu_runs`, `devices`, `adoption_events`, `hil_benches`, `hil_runs`).
-
-### `docker/qemu-runner/`
-- `entrypoint.sh` — Starts `socat TCP-LISTEN:8000,fork,reuseaddr TCP:api:8000` (so QEMU guest `10.0.2.2:8000` reaches `openwrt-forge-api`) and launches Uvicorn on `:8001`.
-- `runner.py` — Runs 6-point serial verification (`POST /runs`, `POST /runs/{run_id}/stop`) and single-instance interactive LuCI preview VM (`POST /preview/start`, `GET /preview/status`, `POST /preview/stop`).
-
-### `mcp-server/`
-- `server.py` (`pyproject.toml`, `Dockerfile`) — `FastMCP` server (`mcp>=1.2.0,<2`) backed by `FORGE_API_URL` exposing:
-  - **16 Tools**: `toh_search_hardware`, `toh_get_device_details`, `list_openwrt_versions_and_profiles`, `list_role_presets`, `resolve_package_plan`, `generate_firmware_config`, `build_firmware_image`, `run_qemu_verification`, `hil_list_benches`, `hil_run_hardware_verification`, `hil_send_uart_command` (blocks `nand/sf/mtd erase|write` & `sysupgrade`!), `controller_list_sites`, `controller_list_devices`, `controller_adopt_device`, `controller_push_config`, `controller_get_topology`.
-  - **5 Resources**: `openwrt://toh/stats`, `openwrt://builds/{build_id}`, `openwrt://qemu/{run_id}/console`, `openwrt://hil/{run_id}/uart`, `openwrt://fleet/topology`.
-
-### `frontend/` (React 19 + Vite 6 + Tailwind v4 + TypeScript)
-- `src/App.tsx` — Persists wizard step, max unlocked step, mode, and `BuilderDraftState` in `localStorage` (`openwrt_forge_state_v1`), auto-polls fleet state when viewing `sites` or `topology`.
-- `src/components/SimpleWizard.tsx` — Locked/sequential 5-step stepper, ToH autocomplete + incremental sync, two-tier branch/version dropdowns, Open/WPA Legacy/WEP Legacy security options, `SecretInput` reveal eye icons, Router Admin credentials for all roles, Step 4 `Enable Fleet Adoption` toggle + Site auto-fill + `Use Docker QEMU (10.0.2.2:8000)` helper, Step 5 `BuildOptionsModal` (`sysupgrade` / `squashfs` / `ext4`).
-- `src/components/AdvancedBuilder.tsx` — 6-section full configurator sharing bidirectional draft state with `SimpleWizard`, live `ConflictDiffPanel`.
-- `src/components/BuildProgressCard.tsx` & `src/components/BuildHistory.tsx` — Progress bar, artifact downloads, Delete button with confirm, `Run QEMU` → `Re-run QEMU` transition, `QEMU Console`, and `Router Web UI`.
-- `src/components/QemuConsoleModal.tsx` — 6-point checklist (with neutral `Inactive` state for Check #6 when adoption is off), header actions (`Launch Router UI`, `Re-run QEMU`, `Stop QEMU`, status badge), collapsible `Live Serial Console (ttyS0)` (`Minimize` / `Open Console`).
-- `src/components/QemuPreviewBanner.tsx` — Bring-up progress bar + 4 milestone pills + auto-expanded boot log while booting + persistent `Boot Log` toggle + `Open Router Web UI` (`http://localhost:8085`).
-- `src/components/SitesPanel.tsx`, `TemplatesPanel.tsx`, `TopologyView.tsx` — Sites create/edit/token-rotate, Config Templates CRUD, Fleet Devices sync badges/template selector/`Adopt`/`Push Config`, Fleet Audit Events feed, interactive SVG Network Topology map + Node Inspector, and FastMCP connection/tools card.
-
----
-
-## 4. Critical Technical Invariants & Hard-Won Fixes (Do Not Regress!)
-
-1. **ASU `"diff_packages": False` is Mandatory**:
-   OpenWrt ASU treats `diff_packages: true` as an exact absolute manifest and strips default core packages (`uci`, `apk`, `netifd`, `base-files`, `uhttpd`), causing broken images in QEMU (`Missing: luci, ...` and `/usr/bin/forge-agent` missing). Both `build_orchestrator.py` and `qemu_orchestrator.py` must send `"diff_packages": False` when submitting to `/api/v1/build` (passing additive packages plus explicit `-pkg` removals).
-2. **OpenWrt 25.12+ uses `apk`, 24.10 uses `opkg`**:
-   Use `apk info 2>/dev/null || opkg list-installed 2>/dev/null` for clean bare package name auditing over serial.
-3. **QEMU Serial Console Flags & Split Echo Markers**:
-   - **Never** combine `-nographic` with `-serial stdio` (`cannot use stdio by multiple character devices`). Always use `-display none -monitor none -serial stdio`.
-   - Always split serial markers with `printf` (e.g., `printf '\n%s%s\n' '__EN' 'D_...'` and `printf '%s%s\n' '__FORGE' '_UCI_OK__'`) so 80-column serial echo line wrapping never triggers false marker matches.
-   - Wait up to 20s for `/etc/uci-defaults` to become empty before asserting UCI checks because ASU executes `defaults` via `/etc/uci-defaults/99_custom` asynchronously relative to early console prompts.
-4. **Live LuCI Preview (`http://localhost:8085`) Invariants**:
-   - **NEVER** call `/etc/init.d/uhttpd restart` during preview bring-up — it kills the running `uhttpd` listening on `:80` and triggers slow self-signed TLS cert generation under TCG QEMU. Wait for `pidof uhttpd` and only `start` if absent.
-   - Wait for `eth1` SLIRP DHCP (`10.0.2.x`) and use **`nft insert rule`** (top of `inet fw4 input` and `input_wan`), **never** `nft add rule` (which appends *after* `jump reject_from_wan` on `router` / `mesh_router` roles and causes `ERR_EMPTY_RESPONSE`).
-   - OpenWrt LuCI sends `X-Frame-Options: sameorigin`, blocking cross-origin `<iframe>` embedding from `:3000`. Always link out (`target="_blank"`) to `http://localhost:8085` rather than adding an iframe back.
-   - Always verify live HTTP (`/cgi-bin/luci/`) with `_probe_http_ready` before transitioning `PreviewManager` to `ready`, and keep `PreviewManager.snapshot()` checking `task_active or proc_running`.
-5. **QEMU Caching & Button Semantics**:
-   - Build-linked cached shadow images use deterministic per-build, per-arch filenames: `/data/builds/{build_id}/qemu-shadow-{qemu_arch}.img.gz`. Never regress `execute_qemu_run` back to `_find_reusable_local_image` only.
-   - Untested builds must display **`Run QEMU`**; tested builds display **`QEMU Console`** + **`Re-run QEMU`**.
-   - Check #6 (`Loopback Adoption Test`) must only run when `adoption_enabled` is true on the build; otherwise `QemuRun` stores `run_adoption_check = False` and displays as neutral **Inactive**.
-6. **20 KB ASU `defaults` Limit & `forge-agent.sh` Size**:
-   ASU enforces `max_defaults_length` (~20,480 bytes). Keep `agent/forge-agent.sh` and `99-forge-bootstrap.sh.j2` compact POSIX `/bin/sh` (`test_uci_generator.py` explicitly asserts `res.size_bytes < 20480` across all 5 roles).
-7. **FastMCP Version Pin (`mcp>=1.2.0,<2`)**:
-   `mcp 2.x` removed `mcp.server.fastmcp.FastMCP` (renaming it to `MCPServer`). Keep `"mcp>=1.2.0,<2"` in `mcp-server/pyproject.toml` and `mcp-server/Dockerfile` unless migrating `mcp-server/server.py` intentionally to `mcp 2.x`.
-8. **Windows Development / Test Environment Constraints**:
-   - **Sandboxed Python `asyncio` hang**: Inside network-isolated Windows sandboxes, `asyncio.new_event_loop()` (and FastAPI `TestClient` / `pytest-asyncio`) hangs trying to create a loopback socketpair. Run `pytest` and `docker compose` commands **unsandboxed** (`BypassSandbox: true`). `ruff` and `npm run build` run cleanly inside the sandbox.
-
----
-
-## 5. Verification Commands (All Passing as of Handoff)
-
-Run these from Windows PowerShell (`backend` & `frontend` checks):
-
-```powershell
-# 1. Backend lint (0 errors)
-C:\Users\mickel\.gemini\antigravity\scratch\openwrt-forge\backend\.venv\Scripts\ruff.exe check `
-  C:\Users\mickel\.gemini\antigravity\scratch\openwrt-forge\backend\app `
-  C:\Users\mickel\.gemini\antigravity\scratch\openwrt-forge\backend\tests
-
-# 2. Full backend pytest suite (44 passed across 10 files)
-C:\Users\mickel\.gemini\antigravity\scratch\openwrt-forge\backend\.venv\Scripts\pytest.exe -v `
-  C:\Users\mickel\.gemini\antigravity\scratch\openwrt-forge\backend\tests
-
-# 3. Frontend TypeScript typecheck + Vite production bundle
-npm --prefix C:\Users\mickel\.gemini\antigravity\scratch\openwrt-forge\frontend run build
-
-# 4. Rebuild & start all 4 Docker Compose services
-docker compose -f C:\Users\mickel\.gemini\antigravity\scratch\openwrt-forge\docker-compose.yml up -d --build
+    browser -->|"HTTP + WebSocket (3600s timeout)"| web
+    browser -->|"HTTP :8085 (hostfwd -> guest :80)"| qemu
+    web -->|"Proxy /api/*"| api
+    agent_ai -->|"MCP HTTP /mcp or stdio"| mcp
+    mcp -->|"REST /api/v1/*"| api
+    api --> data
+    qemu --> data
+    api -->|"ETag / Incremental Diff Sync"| toh
+    api -->|"POST /api/v1/build (diff_packages=false)"| asu
+    api -->|"Target profiles.json & pkg indices"| dl
+    api -->|"NDJSON Stream /runs & /preview/*"| qemu
+    qemu -->|"SLIRP 10.0.2.2:8000 -> socat -> api:8000"| api
+    api -.->|"Phase 3B HTTP/WS"| hilbridge
+    hilbridge -.->|"UART 115200 8N1 + TFTP initramfs"| hilboard
+    api -.->|"Phase 5 Local Build"| ib
+    r1 & ap1 & m1 -->|"Inform / Config Pull / 45s Safe Ack"| api
 ```
 
 ---
 
-## 6. Roadmap for Next Sessions (Claude Opus 5.5)
+## 2. Repository & Docker Compose Topology
 
-### Immediate Next Milestone: **Phase 5 — Local Docker ImageBuilder & Custom On-Router Web UI**
-1. **Local ImageBuilder Service (`docker/imagebuilder/`)**:
-   - Add an on-demand `imagebuilder` service (e.g., Compose profile `local-builder` or dynamic container orchestration using official `openwrt/imagebuilder` tarballs/images for the chosen `target/subtarget` + `openwrt_version`) wired to `BuildEngine.LOCAL_IMAGEBUILDER` in `backend/app/services/build_orchestrator.py`.
-   - Support custom `FILES=` rootfs overlays (including pre-installed `forge-agent`, TLS CA certs, custom LuCI packages, and offline builds when ASU does not carry custom packages).
-   - Stream build logs live over existing `/api/v1/ws/builds/{build_id}` and save resulting artifacts under `/data/builds/<build_id>/` using the same `format_friendly_artifact_name` naming convention.
-2. **Custom On-Router OpenWrt Web UI (`luci-theme-forge` / `luci-app-forge`)**:
-   - Build lightweight on-router UI assets (~150 KB footprint for 8–16 MB flash devices) in a new `router-ui/` or `feeds/forge/` directory:
-     - Clean dark/UniFi-inspired LuCI theme CSS (`luci-theme-forge`) + client-side status/adoption dashboard (`luci-app-forge`) backed by OpenWrt `ubus`/`rpcd` + `/etc/config/forge` status (showing adoption state, controller URL, last inform, config version, mesh/VLAN overview, and one-click re-inform).
-     - Inject into `local_imagebuilder` `FILES=` overlays (or package as `.apk`/`.ipk`), and verify the custom UI live inside our QEMU preview at `http://localhost:8085`.
+### Monorepo Layout
 
-### Deferred Hardware Milestone: **Phase 3B — Physical MediaTek Filogic UART/TFTP HIL (`hil-bridge/`)**
-Wait for user confirmation that their **3.3V USB-to-TTL adapter** has arrived before implementing Phase 3B. When ready, implement per Sections 2 & 5.C of `architecture_and_schema_design.md`:
-- Host-native Python `hil-bridge` (`:8003`, `pyserial` at `115200 8N1` with COM-port mutex + UDP TFTP server on `:69` for `192.168.1.88`) communicating with Docker `api` via `FORGE_HIL_BRIDGE_URL=http://host.docker.internal:8003`.
-- RAM-only U-Boot `tftpboot 0x46000000` + `bootm` automation (`boot_mode="initramfs_ram_only"`, zero flash wear, destructive U-Boot/flash commands blocked unless explicitly authorized).
-- 9-point HIL verification checks (`Checks 1-6` + real Wi-Fi 6/mesh radio bring-up, DSA `bridge vlan show`, bootloader/SPI-NAND flash ID detection for `F50L1G41LC`) + wire up `hil_list_benches`, `hil_run_hardware_verification`, and `hil_send_uart_command` in `mcp-server/server.py`.
+```text
+openwrt-forge/
+├── docker-compose.yml
+├── .env.example
+├── README.md
+├── HANDOFF.md
+├── agent/
+│   ├── 99-forge-bootstrap.sh.j2     # Jinja2 /etc/uci-defaults first-boot template (shquote-hardened)
+│   ├── forge-agent.sh               # POSIX adoption, config pull, SHA-256 & 45s rollback daemon
+│   └── forge-agent.init             # OpenWrt procd init script
+├── backend/
+│   ├── Dockerfile
+│   ├── pyproject.toml
+│   ├── alembic.ini
+│   ├── alembic/versions/
+│   │   ├── 0001_initial_schema.py   # Core 8-table schema
+│   │   └── 0002_site_enrollment_token.py
+│   ├── app/
+│   │   ├── main.py                  # FastAPI lifespan (init_db + engine.dispose) & CORS
+│   │   ├── config.py                # Environment settings & /data directory helpers
+│   │   ├── data/toh_seed.json       # Tracked offline OpenWrt Table of Hardware seed
+│   │   ├── db/
+│   │   │   ├── base.py
+│   │   │   ├── models.py            # 8 SQLAlchemy 2.0 ORM models
+│   │   │   └── session.py           # SQLite WAL + busy_timeout + foreign_keys pragmas
+│   │   ├── schemas/                 # Pydantic v2 contracts & regex input validators
+│   │   ├── services/
+│   │   │   ├── toh_sync.py          # Live dict/list ToH parser, incremental sync & fuzzy search
+│   │   │   ├── asu_client.py        # ASU overview, upstream downloads profiles.json & path guards
+│   │   │   ├── pkg_index.py         # Version-aware apk (25.12+) & opkg (24.10) index parsers
+│   │   │   ├── conflict_resolver.py # 3-Bucket Conflict Engine & flash delta estimator
+│   │   │   ├── uci_generator.py     # Shell-safe Jinja renderer & 20,480-byte ASU cap check
+│   │   │   ├── build_orchestrator.py# ASU build poller, SHA-256 verifier, friendly artifact naming
+│   │   │   ├── qemu_orchestrator.py # HW kmod filter, per-build shadow cache & NDJSON stream hub
+│   │   │   └── config_compiler.py   # Deterministic uci batch compiler + SHA-256 digest
+│   │   └── routers/                 # health, builder, builds, qemu, sites, controller
+│   └── tests/                       # 48 unit & integration tests across 10 test modules
+├── docker/
+│   └── qemu-runner/
+│       ├── Dockerfile               # Debian bookworm-slim + qemu-system-x86/arm + socat + FastAPI
+│       ├── entrypoint.sh            # socat 127.0.0.1:8000 -> api:8000 + uvicorn :8001
+│       └── runner.py                # 6-point serial harness & locked PreviewManager (:8085)
+├── frontend/
+│   ├── Dockerfile                   # Multi-stage Node 22 build -> Nginx Alpine
+│   ├── nginx.conf                   # SPA fallback + /api/ WebSocket proxy (3600s timeouts)
+│   └── src/
+│       ├── App.tsx                  # Persistent localStorage draft/wizard state & fleet polling
+│       ├── api/client.ts            # Typed REST/WS client & getEffectiveAddPackages()
+│       ├── types/forge.ts           # Shared TypeScript interfaces & security presets
+│       ├── utils/clipboard.ts       # HTTPS + plain-HTTP LAN fallback clipboard utility
+│       └── components/              # SimpleWizard, AdvancedBuilder, ConflictDiffPanel,
+│                                    # BuildOptionsModal, BuildProgressCard, BuildHistory,
+│                                    # QemuConsoleModal, QemuPreviewBanner, SitesPanel,
+│                                    # TemplatesPanel, TopologyView, SecretInput
+└── mcp-server/
+    ├── Dockerfile
+    ├── pyproject.toml               # Pins mcp>=1.2.0,<2 + httpx>=0.28.0
+    └── server.py                    # 16 MCP Tools & 5 MCP Resources (HTTP :8002/mcp + stdio)
+```
+
+### Shared `/data` Volume Layout (`forge_data`)
+
+- `/data/forge.db` — SQLite WAL database managed by Alembic (`alembic upgrade head` runs automatically on `api` startup).
+- `/data/cache/toh.json` — Locally cached OpenWrt Table of Hardware merged incrementally from `openwrt.org/toh.json` (falls back seamlessly to `backend/app/data/toh_seed.json` offline).
+- `/data/cache/asu/` — TTL-cached `overview.json` and per-target `profiles/<version>/<target>_<subtarget>.json`.
+- `/data/builds/<build_id>/` — Downloaded firmware images renamed to `<Role>_<Model>_OpenWrt-<ver>-<type>.<ext>`, `sha256sums.txt`, and deterministic cached QEMU shadow images (`qemu-shadow-x86_64.img.gz` / `qemu-shadow-aarch64.img.gz`).
+- `/data/qemu-logs/<run_id>.log` — Complete stripped-ANSI `ttyS0` serial boot transcripts.
+- `/data/hil-logs/<run_id>.log` — Reserved for Phase 3B physical UART transcripts.
+
+---
+
+## 3. Database Schema (SQLite WAL + SQLAlchemy 2.0)
+
+All 8 tables are created and versioned via `backend/alembic/versions/0001_initial_schema.py` and `0002_site_enrollment_token.py`. Every SQLite connection enforces:
+- `PRAGMA journal_mode=WAL;`
+- `PRAGMA synchronous=NORMAL;`
+- `PRAGMA busy_timeout=5000;` (paired with SQLAlchemy `timeout=15`)
+- `PRAGMA foreign_keys=ON;`
+
+### 1. `sites`
+Deployment boundaries grouping fleet devices, regulatory settings, and adoption tokens.
+
+| Column | Type | Constraints / Notes |
+| :--- | :--- | :--- |
+| `id` | `VARCHAR(36)` | UUID primary key |
+| `name` | `VARCHAR(128)` | `UNIQUE NOT NULL` (e.g., `"Home Lab"`) |
+| `timezone` | `VARCHAR(64)` | Default `"UTC"` |
+| `country_code` | `VARCHAR(2)` | ISO-3166 wireless regulatory domain, default `"US"` |
+| `controller_url` | `VARCHAR(255)` | Controller base URL (`http://10.0.2.2:8000` for Docker QEMU or host LAN IP) |
+| `enrollment_token` | `VARCHAR(255)` | Nullable stored enrollment token enabling one-click auto-fill in the Builder UI |
+| `enrollment_token_hash` | `VARCHAR(255)` | `NOT NULL` SHA-256 digest compared via constant-time `secrets.compare_digest` |
+| `auto_adopt` | `BOOLEAN` | If `true`, valid token immediately issues `device_secret`; if `false`, enters `pending_adoption` |
+| `created_at` | `DATETIME` | UTC timestamp |
+
+### 2. `config_templates`
+Reusable role-scoped UCI configuration blueprints assigned to one or many devices within a site.
+
+| Column | Type | Constraints / Notes |
+| :--- | :--- | :--- |
+| `id` | `VARCHAR(36)` | UUID primary key |
+| `site_id` | `VARCHAR(36)` | `FK -> sites.id ON DELETE CASCADE` |
+| `name` | `VARCHAR(128)` | Template display name |
+| `role` | `VARCHAR(32)` | `router \| dumb_ap \| smart_ap \| mesh_node \| mesh_router` |
+| `network_schema_json` | `JSON` | `lan_proto`, `lan_ip`, `lan_netmask`, `gateway`, `dns`, `wan_proto`, `vlans` |
+| `wireless_schema_json` | `JSON` | `radio`, `ssid` (or `ssids[]`), `encryption`, `key`, `isolate`, `fast_roaming` |
+| `mesh_schema_json` | `JSON` | `radio`, `mesh_id`, `mesh_key`, `use_batman_adv` |
+| `version` | `INTEGER` | Monotonic revision (`PATCH /templates/{id}` increments `version` and cascades `config_version_desired` to all assigned devices) |
+| `updated_at` | `DATETIME` | UTC timestamp |
+
+### 3. `devices`
+Inventory, adoption state, topology links, and config sync state for every discovered or adopted OpenWrt node.
+
+| Column | Type | Constraints / Notes |
+| :--- | :--- | :--- |
+| `id` | `VARCHAR(36)` | UUID primary key |
+| `mac_address` | `VARCHAR(17)` | `UNIQUE NOT NULL`, normalized lowercase `aa:bb:cc:dd:ee:ff` |
+| `hostname` | `VARCHAR(128)` | Device system hostname |
+| `site_id` | `VARCHAR(36)` | `FK -> sites.id ON DELETE CASCADE` |
+| `role` | `VARCHAR(32)` | Assigned device role |
+| `template_id` | `VARCHAR(36)` | Nullable `FK -> config_templates.id ON DELETE SET NULL` |
+| `hardware_target` | `VARCHAR(128)` | Reported board target (e.g., `"mediatek/filogic"`, `"x86/64"`) |
+| `hardware_profile` | `VARCHAR(128)` | Reported model/profile (e.g., `"cudy_wr3000s-v1"`) |
+| `openwrt_version` | `VARCHAR(32)` | Running `DISTRIB_RELEASE` |
+| `firmware_build_id` | `VARCHAR(36)` | Nullable `FK -> firmware_builds.id ON DELETE SET NULL` |
+| `adoption_state` | `VARCHAR(32)` | `discovered \| pending_adoption \| adopting \| adopted \| provisioning \| online \| offline \| degraded \| error` |
+| `ip_address` | `VARCHAR(64)` | Last reported LAN/management IPv4 address |
+| `uplink_device_id` | `VARCHAR(36)` | Nullable self-`FK -> devices.id ON DELETE SET NULL` (validated against self-cycles & missing IDs; auto-inferred to site gateway for AP/mesh nodes) |
+| `uplink_type` | `VARCHAR(16)` | `wired \| mesh \| wireless \| unknown` |
+| `config_version_desired` | `INTEGER` | Target config revision queued on controller (default `1`) |
+| `config_version_applied` | `INTEGER` | Last revision confirmed via `/api/v1/agent/ack` (default `0`) |
+| `device_secret_hash` | `VARCHAR(255)` | Nullable SHA-256 hash of per-device Bearer secret issued upon adoption |
+| `last_seen_at` | `DATETIME` | UTC timestamp of last inform/pull/ack |
+| `telemetry_json` | `JSON` | `uptime_sec`, `mem_available_kb`, and extensible interface/radio stats |
+
+### 4. `firmware_builds`
+Record of every firmware build, resolved package plan, UCI script, and verified output artifacts.
+
+| Column | Type | Constraints / Notes |
+| :--- | :--- | :--- |
+| `id` | `VARCHAR(36)` | UUID primary key |
+| `target` | `VARCHAR(128)` | OpenWrt `target/subtarget` |
+| `profile` | `VARCHAR(128)` | OpenWrt ASU profile ID |
+| `openwrt_version` | `VARCHAR(32)` | Exact release version or `SNAPSHOT` |
+| `role` | `VARCHAR(32)` | Role preset or `"custom"` |
+| `builder_mode` | `VARCHAR(16)` | `simple \| advanced` |
+| `engine` | `VARCHAR(32)` | `asu \| local_imagebuilder` |
+| `requested_packages_json` | `JSON` | User/role requested package additions |
+| `resolved_packages_json` | `JSON` | Final package array including `-pkg` exclusions |
+| `conflict_report_json` | `JSON` | 3-bucket diff report + `adoption_enabled`, `selected_image_types`, `current_stage`, `progress_pct`, `build_logs`, `build_error` |
+| `uci_defaults_script` | `TEXT` | Exact rendered `99-forge-bootstrap` script |
+| `asu_request_hash` | `VARCHAR(128)` | Upstream ASU request hash |
+| `status` | `VARCHAR(32)` | `queued \| building \| succeeded \| failed` |
+| `artifacts_json` | `JSON` | Array of `{filename, original_filename, image_type, size_bytes, sha256}` |
+| `qemu_run_id` | `VARCHAR(36)` | Most recent linked `qemu_runs.id` |
+| `created_at` | `DATETIME` | UTC timestamp |
+
+### 5. `qemu_runs`
+Tracks Tier 1 Docker QEMU generic boot verification runs.
+
+| Column | Type | Constraints / Notes |
+| :--- | :--- | :--- |
+| `id` | `VARCHAR(36)` | UUID primary key |
+| `build_id` | `VARCHAR(36)` | `FK -> firmware_builds.id ON DELETE CASCADE` |
+| `qemu_arch` | `VARCHAR(16)` | `x86_64 \| aarch64` |
+| `qemu_target` | `VARCHAR(32)` | `x86/64 \| armsr/armv8` |
+| `shadow_packages_json` | `JSON` | Generic-compatible packages tested in QEMU |
+| `filtered_hw_packages_json` | `JSON` | SoC/radio `kmod-*`, firmware blobs, and bootloader tools excluded from the generic VM |
+| `status` | `VARCHAR(32)` | `queued \| building_test_image \| booting \| running_checks \| passed \| failed \| timed_out \| stopped` |
+| `boot_duration_sec` | `FLOAT` | Seconds from QEMU launch to `procd` / console ready |
+| `checks_json` | `JSON` | Pass/fail/skipped dictionary for Checks 1–6 + `run_adoption_check` flag |
+| `console_log_path` | `VARCHAR(512)` | Log file path under `/data/qemu-logs/<run_id>.log` |
+| `started_at` / `finished_at` | `DATETIME` | UTC timestamps |
+
+### 6. `adoption_events`
+Append-only fleet audit log (`id INTEGER AUTOINCREMENT`, `device_id FK -> devices.id ON DELETE SET NULL`, `event_type`, `severity`, `payload_json`, `created_at`). Records `device_discovered`, `adoption_approved`, `adopted`, `device_updated`, `template_updated`, `config_pushed`, `config_pulled`, `config_applied`, `config_rollback`, and `config_error`.
+
+### 7. `hil_benches` & 8. `hil_runs` (Phase 3B Schema Ready)
+- **`hil_benches`**: Registers physical UART/TFTP routers (`id`, `name`, `hardware_target`, `hardware_profile`, `board_model`, `serial_port`, `baud_rate=115200`, `tftp_bind_ip="192.168.1.88"`, `uboot_load_addr="0x46000000"`, `power_control_type`, `power_control_config_json`, `status`, `detected_flash_chip`, `last_seen_at`).
+- **`hil_runs`**: Tracks RAM-only `initramfs` hardware verification runs (`id`, `build_id FK`, `bench_id FK`, `boot_mode="initramfs_ram_only"`, `shadow_profile_used`, `status`, `boot_duration_sec`, `checks_json`, `uart_log_path`, `started_at`, `finished_at`).
+
+---
+
+## 4. Adoption Agent (`forge-agent`) & Safe Provisioning Protocol
+
+### Security & Footprint Design
+- **Rendered Size**: Complete `/etc/uci-defaults/99-forge-bootstrap` (including embedded `/usr/bin/forge-agent` and `/etc/init.d/forge-agent`) renders to **~9.5–10.5 KB**, well inside ASU's 20,480-byte limit enforced by `UciGeneratorService`.
+- **Shell & JSON Injection Hardening**:
+  - `UciGenerateRequest` enforces strict regex validation on `admin_username` (`^[a-z_][a-z0-9_-]{0,31}$`), wireless/mesh `radio` names (`^[a-zA-Z0-9_]+$`), `disabled_services` (`^[a-zA-Z0-9._-]+$`), and rejects heredoc delimiter lines (`EOF_SSH`, `EOF_FORGE_*`) and control characters (`\0`, `\r`, `\n`).
+  - `forge-agent.sh` sanitizes all device strings (`hostname`, `/tmp/sysinfo/model`, `board_name`, tokens) via a POSIX `json_esc()` helper and normalizes numeric telemetry fields before constructing JSON payloads.
+  - `config_compiler.py` deterministically compiles `Device + ConfigTemplate + Site` into an executable `uci batch` script + SHA-256 hex digest, rejecting control characters in scalar UCI values.
+
+### Provisioning & 45-Second Auto-Rollback Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Dev as "OpenWrt Node (forge-agent)"
+    participant Ctrl as "FastAPI Controller (:8000)"
+    participant Op as "Operator UI / MCP Client"
+
+    Note over Dev: First boot runs /etc/uci-defaults/99-forge-bootstrap
+    Dev->>Ctrl: POST /api/v1/agent/inform (MAC, hostname, role, enrollment_token, telemetry)
+
+    alt Site auto_adopt = true
+        Ctrl-->>Dev: 200 OK (state=adopted, device_id, device_secret, config_version_desired=1)
+    else Site auto_adopt = false
+        Ctrl-->>Dev: 200 OK (state=pending_adoption, device_id)
+        Op->>Ctrl: POST /api/v1/devices/{id}/adopt (assign role / template_id)
+        Dev->>Ctrl: POST /api/v1/agent/inform (next 30s cycle)
+        Ctrl-->>Dev: 200 OK (state=online, device_id, device_secret, config_version_desired)
+    end
+
+    Note over Dev,Ctrl: Whenever config_version_desired > config_version_applied
+    Dev->>Ctrl: GET /api/v1/agent/config/{device_id} (Authorization: Bearer device_secret)
+    Ctrl-->>Dev: 200 OK (config_version, uci_batch, sha256)
+    Dev->>Dev: Verify sha256sum == sha256 & backup /etc/config -> /tmp/forge-backup
+    Dev->>Dev: Apply uci batch, uci commit, reload system/network/wireless
+
+    alt GET /api/v1/health reachable within 45s
+        Dev->>Ctrl: POST /api/v1/agent/ack (status="ok", config_version_applied)
+        Ctrl-->>Dev: 200 OK (adoption_state="online")
+    else Controller unreachable for 45s
+        Dev->>Dev: Restore /tmp/forge-backup/config -> /etc/config & reload network
+        Dev->>Ctrl: POST /api/v1/agent/ack (status="rolled_back", error_detail)
+        Ctrl-->>Dev: 200 OK (adoption_state="degraded", logs config_rollback warning)
+    end
+```
+
+---
+
+## 5. Dual-Mode Builder & Deterministic Conflict Resolution Engine
+
+### Built-In 5-Role Preset Matrix (`backend/app/schemas/presets.py`)
+
+| Role ID | NAT / Firewall / DHCP | Baseline Added Packages | Auto-Excluded Packages | Disabled Init Services |
+| :--- | :--- | :--- | :--- | :--- |
+| `router` | Enabled | `luci`, `curl`, `ca-bundle` | *(none)* | *(none)* |
+| `dumb_ap` | Disabled (Bridged L2) | `luci`, `curl`, `ca-bundle`, `wpad-mbedtls` | `-wpad-basic-mbedtls` | `dnsmasq`, `odhcpd`, `firewall` |
+| `smart_ap` | Disabled (`802.1Q` VLANs) | `luci`, `curl`, `ca-bundle`, `wpad-mbedtls`, `usteer` | `-wpad-basic-mbedtls` | `dnsmasq`, `odhcpd`, `firewall` |
+| `mesh_node` | Disabled (`802.11s` / `bat0` client) | `luci`, `curl`, `ca-bundle`, `wpad-mesh-mbedtls` (+ optional `kmod-batman-adv`, `batctl-full`) | `-wpad-basic-mbedtls`, `-wpad-mbedtls` | `dnsmasq`, `odhcpd`, `firewall` |
+| `mesh_router` | Enabled (`802.11s` / `bat0` server) | `luci`, `curl`, `ca-bundle`, `wpad-mesh-mbedtls` (+ optional `kmod-batman-adv`, `batctl-full`) | `-wpad-basic-mbedtls`, `-wpad-mbedtls` | *(none)* |
+
+### Conflict Resolution Rules (`backend/app/services/conflict_resolver.py`)
+
+`ConflictResolver.resolve()` combines live package index metadata (`APKINDEX` on 25.12+, `Packages` on 24.10) with curated mutual-exclusion groups (`wpad`, `dnsmasq`, `firewall4`/`firewall`, `batctl`, `ip`, `iw`, `tcpdump`, `luci-ssl`):
+
+1. **Hard Conflicts (`can_build = False`)**: Two explicitly requested packages belong to the same mutual-exclusion group or declare a direct/virtual provider conflict. Blocks build until resolved via one-click UI swap.
+2. **3-Bucket Diff Output**:
+   - `keeping`: Non-conflicting profile default packages.
+   - `adding` + `auto_dependencies`: Newly requested packages and non-conflicting transitive dependencies.
+   - `removing_due_to_conflict` + `explicitly_removed`: Profile defaults (or explicit/role exclusions when `profile_default_packages` is empty) emitted as `-<package>` in `final_asu_packages`.
+3. **Flash Footprint Estimator**: Computes net KB delta against `device_flash_mb` and raises graduated warnings for `<= 4 MB`, `<= 8 MB`, and `<= 16 MB` flash devices.
+
+---
+
+## 6. Build & Tiered Verification Pipeline
+
+### A. OpenWrt ASU Build Orchestrator (`build_orchestrator.py`)
+- Submits builds to `POST https://sysupgrade.openwrt.org/api/v1/build` with `"diff_packages": False` (ensuring ASU applies additive packages and `-pkg` exclusions on top of target profile defaults without stripping core packages like `base-files`, `netifd`, or `uhttpd`).
+- Polls `202 Accepted` statuses while streaming stage/percentage updates over `/api/v1/ws/builds/{build_id}`.
+- Filters returned artifacts against user-selected formats (`sysupgrade`, `squashfs`, `ext4` with safe fallback if a board uses non-standard image labels), verifies every artifact's SHA-256 digest, fails cleanly if zero downloadable artifacts are returned, and renames outputs to `<Role>_<Model>_OpenWrt-<version>-<type>.<ext>`.
+
+### B. Tier 1: Docker QEMU Verification & Live LuCI Preview (`qemu-runner`)
+1. **Shadow Image Strategy**:
+   - Native `x86/64` or `armsr/armv8` builds reuse their compiled combined `.img.gz` artifact directly.
+   - SoC builds (e.g., `mediatek/filogic`, `ath79/generic`) strip SoC-specific packages (`kmod-mt76*`, `kmod-ath*`, `*-firmware-*`, `uboot-envtools`, `kmod-dsa-*`) into `filtered_hw_packages_json`, build an `x86/64` (or `armsr/armv8`) generic shadow image carrying the exact same userland packages and `99-forge-bootstrap` script, and cache it at `/data/builds/<build_id>/qemu-shadow-<arch>.img.gz`.
+2. **6-Point Serial Harness (`POST /runs`)**:
+   - Invokes QEMU with `-display none -monitor none -serial stdio` (never combining `-nographic` with `-serial stdio`).
+   - Splits serial sentinel markers across `printf '%s%s\n'` arguments so 80-column serial echo never causes premature marker matches.
+   - Waits for `/etc/uci-defaults` to empty before running Checks 3–6, and skips Check #6 (`Loopback Adoption Test`) as neutral **Inactive** when `adoption_enabled` is false.
+3. **Interactive LuCI Preview (`POST /preview/start` -> `:8085`)**:
+   - Protected by an `asyncio.Lock()` in `PreviewManager` with guaranteed temp disk cleanup on stop or error.
+   - Configures QEMU SLIRP `hostfwd=tcp:0.0.0.0:8085-:80`, inserts top-of-chain `nft insert rule inet fw4 input/input_wan tcp dport 80 accept` rules (avoiding `uhttpd restart` so TLS keygen under TCG does not reset connections), runs `forge-agent --once` against `http://10.0.2.2:8000` when adoption is enabled, and probes `/cgi-bin/luci/` over HTTP before marking the preview `ready`.
+
+### C. Tier 2 (Phase 3B Specification): Physical MediaTek Filogic UART/TFTP HIL
+- **Target Hardware**: MediaTek MT7981BA / Filogic 820 routers (e.g., **Cudy WR3000S v1**, **Cudy RE3000**) wired via 3.3V TTL UART (**TX, RX, GND only** at `115200 8N1`) + Ethernet (`192.168.1.88` TFTP host).
+- **Zero-Flash-Wear Boot (`boot_mode="initramfs_ram_only"`)**: `hil-bridge` (`:8003` on the host) interrupts U-Boot, runs `tftpboot 0x46000000 openwrt-initramfs.bin` + `bootm 0x46000000`, and executes a **9-Point Verification Suite** (Checks 1–6 over physical LAN + Check 7 `wifi status`/`iw dev` physical radio bring-up + Check 8 `bridge vlan show` DSA audit + Check 9 SPI-NAND flash ID detection for `F50L1G41LC`).
+
+---
+
+## 7. API & FastMCP Reference
+
+### FastAPI REST & WebSocket Endpoints (`/api/v1`)
+
+| Router | Endpoints | Description |
+| :--- | :--- | :--- |
+| `health.py` | `GET /health` | DB connectivity, cached ToH count, supported package managers |
+| `builder.py` | `GET /builder/roles`, `POST /builder/resolve`, `GET /toh/search`, `GET /toh/status`, `POST /toh/sync`, `GET /asu/releases`, `GET /asu/overview`, `GET /asu/profiles/{version}/{target}/{subtarget}` | Hardware search/sync, release/profile metadata (via `downloads.openwrt.org`), and 3-bucket conflict resolution |
+| `builds.py` | `POST /builder/generate-uci`, `POST /builds`, `GET /builds`, `GET /builds/{id}`, `DELETE /builds/{id}`, `GET /builds/{id}/artifacts/{filename}`, `WS /ws/builds/{id}` | UCI script generation, ASU build lifecycle, artifact downloads & live build streaming |
+| `qemu.py` | `POST /builds/{id}/qemu-verify`, `GET /qemu/runs`, `GET /qemu/runs/{id}`, `GET /qemu/runs/{id}/console`, `POST /qemu/runs/{id}/stop`, `WS /ws/qemu/{id}`, `POST /builds/{id}/qemu-preview/start`, `GET /qemu/preview/status`, `POST /qemu/preview/stop` | 6-point QEMU verification runs, console streaming, VM stop control & `:8085` LuCI preview |
+| `sites.py` | `GET /sites`, `POST /sites`, `PATCH /sites/{id}`, `POST /sites/{id}/rotate-token`, `DELETE /sites/{id}` | Fleet Sites CRUD and enrollment token rotation |
+| `controller.py` | `POST /agent/inform`, `GET /agent/config/{device_id}`, `POST /agent/ack`, `GET /devices`, `GET /devices/{id}`, `PATCH /devices/{id}`, `POST /devices/{id}/adopt`, `POST /devices/{id}/push-config`, `DELETE /devices/{id}`, `GET /templates`, `POST /templates`, `PATCH /templates/{id}`, `DELETE /templates/{id}`, `GET /fleet/topology`, `GET /fleet/events` | Agent wire protocol, device management, Config Templates CRUD with revision cascading, topology graph & audit events |
+
+### FastMCP Tools & Resources (`mcp-server/server.py`)
+
+- **16 Tools**: `toh_search_hardware`, `toh_get_device_details`, `list_openwrt_versions_and_profiles`, `list_role_presets`, `resolve_package_plan`, `generate_firmware_config`, `build_firmware_image`, `run_qemu_verification`, `hil_list_benches`, `hil_run_hardware_verification`, `hil_send_uart_command` *(blocks `nand`/`sf`/`mtd`, `sysupgrade`, `firstboot`, `jffs2reset`, `ubiformat`, `fw_setenv`, `rm -rf /`, and raw block-device writes)*, `controller_list_sites`, `controller_list_devices`, `controller_adopt_device`, `controller_push_config`, `controller_get_topology`.
+- **5 Resources**: `openwrt://toh/stats`, `openwrt://builds/{build_id}`, `openwrt://qemu/{run_id}/console`, `openwrt://hil/{run_id}/uart`, `openwrt://fleet/topology`.
+
+---
+
+## 8. Standing Technical Invariants & Verification Commands
+
+### Operational Invariants (Do Not Regress)
+1. **Keep `"diff_packages": False` in ASU `/api/v1/build` requests** (`build_orchestrator.py`, `qemu_orchestrator.py`): ASU's `diff_packages: true` replaces the entire base profile package set and strips essential OpenWrt packages.
+2. **Never combine `-nographic` with `-serial stdio` in QEMU**: Always use `-display none -monitor none -serial stdio` and split serial echo markers across `printf` arguments.
+3. **Never call `/etc/init.d/uhttpd restart` during QEMU LuCI preview bring-up**: Only `start` `uhttpd` if `pidof uhttpd` is empty, always insert `fw4` rules at the top of `input` / `input_wan` with `nft insert rule` (not `nft add rule`), and probe `/cgi-bin/luci/` before transitioning to `ready`.
+4. **Preserve `< 20,480` byte rendered `99-forge-bootstrap` budget**: Enforced across all 5 roles in `test_uci_generator.py`.
+5. **Pin `mcp>=1.2.0,<2` in `mcp-server/`**: `mcp 2.x` breakingly relocated `mcp.server.fastmcp.FastMCP`.
+
+### Verification Suite
+
+```bash
+# 1. Lint all Python services (backend, QEMU runner, FastMCP server)
+ruff check backend/app backend/tests docker/qemu-runner/runner.py mcp-server/server.py
+
+# 2. Run full backend test suite (48 tests across 10 test modules)
+pytest -v backend/tests
+
+# 3. Typecheck and build production frontend bundle
+npm --prefix frontend run build
+
+# 4. Build and start all 4 Docker Compose containers
+docker compose up -d --build
+```

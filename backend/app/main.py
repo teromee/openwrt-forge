@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.db.session import init_db
+from app.db.session import engine, init_db
 from app.routers import builder, builds, controller, health, qemu, sites
 
 
@@ -14,7 +14,10 @@ from app.routers import builder, builds, controller, health, qemu, sites
 async def lifespan(_app: FastAPI):
     settings.ensure_dirs()
     init_db()
-    yield
+    try:
+        yield
+    finally:
+        engine.dispose()
 
 
 app = FastAPI(

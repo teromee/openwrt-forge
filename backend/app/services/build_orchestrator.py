@@ -451,6 +451,11 @@ class BuildOrchestrator:
                     )
                 )
 
+            if not artifacts:
+                raise RuntimeError(
+                    "ASU completed without returning any downloadable firmware images."
+                )
+
             if sha_lines:
                 (build_out_dir / "sha256sums.txt").write_text(
                     "\n".join(sha_lines) + "\n", encoding="utf-8"

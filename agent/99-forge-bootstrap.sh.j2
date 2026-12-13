@@ -11,9 +11,9 @@ uci commit system
 {% if admin_password %}
 printf '%s\n%s\n' {{ admin_password | shquote }} {{ admin_password | shquote }} | passwd root >/dev/null 2>&1 || true
 {% if admin_username and admin_username != 'root' %}
-if ! grep -q "^${ADMIN_USER:-{{ admin_username }}}:" /etc/passwd 2>/dev/null; then
-    echo "{{ admin_username }}:x:0:0:Forge Admin:/root:/bin/ash" >> /etc/passwd
-    echo "{{ admin_username }}:!:0:0:99999:7:::" >> /etc/shadow
+if ! grep -q "^{{ admin_username }}:" /etc/passwd 2>/dev/null; then
+    printf '%s:x:0:0:Forge Admin:/root:/bin/ash\n' {{ admin_username | shquote }} >> /etc/passwd
+    printf '%s:!:0:0:99999:7:::\n' {{ admin_username | shquote }} >> /etc/shadow
 fi
 printf '%s\n%s\n' {{ admin_password | shquote }} {{ admin_password | shquote }} | passwd {{ admin_username | shquote }} >/dev/null 2>&1 || true
 uci set rpcd.forge_admin=login
@@ -114,7 +114,7 @@ for radio in radio0 radio1; do
 done
 
 {% for ssid in wireless %}
-if uci -q get wireless.{{ ssid.radio }} >/dev/null 2>&1; then
+if uci -q get {{ ('wireless.' + ssid.radio) | shquote }} >/dev/null 2>&1; then
     sec="forge_ap_{{ loop.index0 }}"
     uci set wireless.${sec}=wifi-iface
     uci set wireless.${sec}.device={{ ssid.radio | shquote }}
@@ -141,7 +141,7 @@ fi
 {% endfor %}
 
 {% if role in ['mesh_node', 'mesh_router'] and mesh and mesh.mesh_id %}
-if uci -q get wireless.{{ mesh.radio }} >/dev/null 2>&1; then
+if uci -q get {{ ('wireless.' + mesh.radio) | shquote }} >/dev/null 2>&1; then
     uci set wireless.forge_mesh=wifi-iface
     uci set wireless.forge_mesh.device={{ mesh.radio | shquote }}
     uci set wireless.forge_mesh.mode='mesh'

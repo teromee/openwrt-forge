@@ -2,6 +2,7 @@ import { Copy, ExternalLink, Globe, Loader2, Square, Terminal, XCircle } from "l
 import { useEffect, useRef, useState } from "react";
 import { getQemuPreviewStatus, stopQemuPreview } from "../api/client";
 import type { QemuPreviewStatus } from "../types/forge";
+import { copyToClipboard } from "../utils/clipboard";
 
 interface Props {
   externalStatus?: QemuPreviewStatus | null;
@@ -102,6 +103,8 @@ export function QemuPreviewBanner({ externalStatus, onStatusChange }: Props) {
       const stopped = await stopQemuPreview();
       setPreview(stopped);
       onStatusChange?.(stopped);
+    } catch {
+      // Ignore transient stop error; next poll updates status
     } finally {
       setStopping(false);
     }
@@ -162,7 +165,9 @@ export function QemuPreviewBanner({ externalStatus, onStatusChange }: Props) {
               </a>
               <button
                 type="button"
-                onClick={() => navigator.clipboard.writeText(preview.webui_url)}
+                onClick={() => {
+                  void copyToClipboard(preview.webui_url);
+                }}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
               >
                 <Copy className="h-3.5 w-3.5" />

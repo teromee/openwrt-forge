@@ -129,3 +129,20 @@ def test_flash_estimator_warns_on_constrained_8mb_device() -> None:
     assert res.flash_estimate.device_flash_mb == 8
     assert res.flash_estimate.net_delta_kb > 1536
     assert len(res.flash_estimate.warnings) >= 2
+
+
+def test_role_and_user_removals_emitted_when_profile_defaults_empty() -> None:
+    resolver = ConflictResolver()
+    res = resolver.resolve(
+        PackageResolveRequest(
+            openwrt_version="25.12.6",
+            role=DeviceRole.SMART_AP,
+            profile_default_packages=[],
+            remove_packages=["ppp"],
+        )
+    )
+    assert res.can_build is True
+    assert "wpad-basic-mbedtls" in res.explicitly_removed
+    assert "ppp" in res.explicitly_removed
+    assert "-wpad-basic-mbedtls" in res.final_asu_packages
+    assert "-ppp" in res.final_asu_packages

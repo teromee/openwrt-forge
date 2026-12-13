@@ -2,6 +2,7 @@ import { CheckCircle2, Copy, Download, Loader2, Play, RotateCcw, Terminal, XCirc
 import { useEffect, useState } from "react";
 import { buildArtifactUrl, buildWsUrl, getBuild, startQemuVerify } from "../api/client";
 import type { BuildArtifact, FirmwareBuild } from "../types/forge";
+import { copyToClipboard } from "../utils/clipboard";
 import { QemuConsoleModal } from "./QemuConsoleModal";
 
 interface Props {
@@ -227,6 +228,10 @@ export function BuildProgressCard({ build, onUpdated }: Props) {
                     setQemuRunId(run.id);
                     setShowQemuModal(true);
                     onUpdated?.({ ...build, qemu_run_id: run.id });
+                  } catch (err) {
+                    setErrorMsg(
+                      err instanceof Error ? err.message : "Failed to start QEMU verification"
+                    );
                   } finally {
                     setStartingQemu(false);
                   }
@@ -256,7 +261,9 @@ export function BuildProgressCard({ build, onUpdated }: Props) {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => navigator.clipboard.writeText(art.sha256)}
+                  onClick={() => {
+                    void copyToClipboard(art.sha256);
+                  }}
                   className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-300 hover:bg-slate-700"
                 >
                   <Copy className="h-3 w-3" /> SHA

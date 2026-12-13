@@ -13,8 +13,9 @@ build/
 node_modules/
 frontend/dist/
 
-# Local runtime data & secrets
-data/
+# Local runtime data & secrets (keep backend/app/data/toh_seed.json tracked)
+/data/
+backend/data/
 .env
 *.db
 *.db-shm

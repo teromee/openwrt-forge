@@ -29,7 +29,7 @@ def _clean_opkg_list(raw: str) -> list[str]:
     items: list[str] = []
     for part in raw.split(","):
         cleaned = _OPKG_CONSTRAINT_RE.sub("", part).strip()
-        if cleaned and not cleaned.startswith("libc") or cleaned == "libc":
+        if cleaned:
             items.append(cleaned)
     return items
 

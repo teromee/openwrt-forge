@@ -20,6 +20,7 @@ import {
   createBuild,
   generateUci,
   getAsuReleases,
+  getEffectiveAddPackages,
   getTohStatus,
   resolvePackages,
   searchToh,
@@ -218,6 +219,8 @@ export function SimpleWizard({
     try {
       const res = await getAsuReleases(true);
       setReleaseBranches(res.branches);
+    } catch {
+      // Keep existing cached release list on transient network error
     } finally {
       setRefreshingReleases(false);
     }
@@ -246,14 +249,7 @@ export function SimpleWizard({
     let active = true;
     setResolving(true);
 
-    const effectiveAdds = [...draft.addPackages];
-    if (
-      (draft.role === "mesh_node" || draft.role === "mesh_router") &&
-      draft.useBatmanAdv
-    ) {
-      if (!effectiveAdds.includes("kmod-batman-adv")) effectiveAdds.push("kmod-batman-adv");
-      if (!effectiveAdds.includes("batctl-full")) effectiveAdds.push("batctl-full");
-    }
+    const effectiveAdds = getEffectiveAddPackages(draft);
 
     Promise.all([
       resolvePackages({
