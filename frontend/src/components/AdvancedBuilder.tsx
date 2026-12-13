@@ -30,6 +30,7 @@ import {
   type RolePreset,
   type Site,
 } from "../types/forge";
+import { disabledServicesAfterRoleChange } from "../utils/builderLogic";
 import { BuildOptionsModal } from "./BuildOptionsModal";
 import { BuildProgressCard } from "./BuildProgressCard";
 import { ConflictDiffPanel } from "./ConflictDiffPanel";
@@ -374,12 +375,19 @@ export function AdvancedBuilder({
                 <label className="mb-1 block text-xs text-slate-400">Role Baseline Preset</label>
                 <select
                   value={draft.role ?? ""}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextRole = (e.target.value || null) as DeviceRole | null;
                     setDraft((prev) => ({
                       ...prev,
-                      role: (e.target.value || null) as DeviceRole | null,
-                    }))
-                  }
+                      role: nextRole,
+                      disabledServices: disabledServicesAfterRoleChange(
+                        prev.role,
+                        nextRole,
+                        prev.disabledServices,
+                        roles,
+                      ),
+                    }));
+                  }}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
                 >
                   <option value="">None (Pure Custom)</option>

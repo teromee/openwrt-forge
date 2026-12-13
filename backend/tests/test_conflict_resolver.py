@@ -17,6 +17,14 @@ BASE_DEFAULTS = [
 ]
 
 
+def _assert_signed_packages_disjoint_when_buildable(res) -> None:
+    if not res.can_build:
+        return
+    positive = {pkg for pkg in res.final_asu_packages if not pkg.startswith("-")}
+    negative = {pkg[1:] for pkg in res.final_asu_packages if pkg.startswith("-")}
+    assert positive.isdisjoint(negative)
+
+
 def test_mesh_node_swaps_wpad_basic_for_wpad_mesh() -> None:
     resolver = ConflictResolver()
     res = resolver.resolve(
@@ -39,6 +47,7 @@ def test_mesh_node_swaps_wpad_basic_for_wpad_mesh() -> None:
     assert "wpad-mesh-mbedtls" in res.final_asu_packages
     assert "wpad-basic-mbedtls" not in res.keeping
     assert "dnsmasq" in res.disabled_services
+    _assert_signed_packages_disjoint_when_buildable(res)
 
 
 def test_smart_ap_swaps_wpad_and_adds_usteer() -> None:
@@ -57,6 +66,7 @@ def test_smart_ap_swaps_wpad_and_adds_usteer() -> None:
     assert "wpad-mbedtls" in res.adding
     assert "usteer" in res.adding
     assert any(c.removed_package == "wpad-basic-mbedtls" for c in res.removing_due_to_conflict)
+    _assert_signed_packages_disjoint_when_buildable(res)
 
 
 def test_dnsmasq_full_and_firewall_legacy_auto_remove_defaults() -> None:
@@ -75,6 +85,7 @@ def test_dnsmasq_full_and_firewall_legacy_auto_remove_defaults() -> None:
     assert "firewall4" in removed_names
     assert "-dnsmasq" in res.final_asu_packages
     assert "-firewall4" in res.final_asu_packages
+    _assert_signed_packages_disjoint_when_buildable(res)
 
 
 def test_hard_conflict_detected_for_mutually_exclusive_user_packages() -> None:
@@ -112,6 +123,7 @@ def test_index_driven_conflicts_and_dependencies() -> None:
         for c in res.removing_due_to_conflict
     )
     assert "helper-lib" in res.auto_dependencies
+    _assert_signed_packages_disjoint_when_buildable(res)
 
 
 def test_flash_estimator_warns_on_constrained_8mb_device() -> None:
@@ -129,6 +141,7 @@ def test_flash_estimator_warns_on_constrained_8mb_device() -> None:
     assert res.flash_estimate.device_flash_mb == 8
     assert res.flash_estimate.net_delta_kb > 1536
     assert len(res.flash_estimate.warnings) >= 2
+    _assert_signed_packages_disjoint_when_buildable(res)
 
 
 def test_role_and_user_removals_emitted_when_profile_defaults_empty() -> None:
@@ -146,3 +159,27 @@ def test_role_and_user_removals_emitted_when_profile_defaults_empty() -> None:
     assert "ppp" in res.explicitly_removed
     assert "-wpad-basic-mbedtls" in res.final_asu_packages
     assert "-ppp" in res.final_asu_packages
+    _assert_signed_packages_disjoint_when_buildable(res)
+
+
+def test_explicit_add_and_remove_of_same_package_is_a_hard_conflict() -> None:
+    """Mesh BATMAN-adv checked plus an explicit -batctl-full must not build."""
+    resolver = ConflictResolver()
+    res = resolver.resolve(
+        PackageResolveRequest(
+            openwrt_version="25.12.0",
+            role=DeviceRole.MESH_NODE,
+            profile_default_packages=["base-files", "wpad-basic-mbedtls"],
+            add_packages=["kmod-batman-adv", "batctl-full"],
+            remove_packages=["-batctl-full"],
+            device_flash_mb=128,
+        )
+    )
+
+    assert res.can_build is False
+    assert any("batctl-full" in conflict.reason for conflict in res.hard_conflicts)
+    assert any("BATMAN-adv" in conflict.reason for conflict in res.hard_conflicts)
+    positive = {pkg for pkg in res.final_asu_packages if not pkg.startswith("-")}
+    negative = {pkg[1:] for pkg in res.final_asu_packages if pkg.startswith("-")}
+    assert "batctl-full" not in positive or "batctl-full" not in negative
+    assert positive.isdisjoint(negative)

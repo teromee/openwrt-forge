@@ -72,22 +72,66 @@ def _validate_uplink_device(
     device_id: str,
     uplink_device_id: str | None,
 ) -> str | None:
+    """Reject a missing uplink, a cross-site uplink, a self-link, and any cycle."""
     if not uplink_device_id:
         return None
     cleaned = uplink_device_id.strip()
     if not cleaned:
         return None
+    device = db.get(Device, device_id)
+    if device is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
     if cleaned == device_id:
         raise HTTPException(
             status_code=422,
             detail="A device cannot set itself as its own uplink.",
         )
-    if db.get(Device, cleaned) is None:
+    uplink = db.get(Device, cleaned)
+    if uplink is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Uplink device not found.",
         )
+    if uplink.site_id != device.site_id:
+        raise HTTPException(
+            status_code=422,
+            detail="Uplink device must belong to the same site.",
+        )
+
+    visited = {device_id}
+    current: Device | None = uplink
+    while current is not None:
+        if current.id in visited:
+            raise HTTPException(
+                status_code=422,
+                detail="Uplink assignment would create a cycle.",
+            )
+        visited.add(current.id)
+        if not current.uplink_device_id:
+            break
+        current = db.get(Device, current.uplink_device_id)
     return cleaned
+
+
+def _require_same_site_template(
+    db: Session,
+    device: Device,
+    template_id: str,
+) -> ConfigTemplate:
+    tpl = db.get(ConfigTemplate, template_id)
+    if tpl is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Config template not found")
+    if tpl.site_id != device.site_id:
+        raise HTTPException(
+            status_code=422,
+            detail="Config template must belong to the same site as the device.",
+        )
+    return tpl
+
+
+def _site_for_token(db: Session, enrollment_token: str) -> Site | None:
+    token_hash = _sha256(enrollment_token)
+    return db.scalar(select(Site).where(Site.enrollment_token_hash == token_hash))
 
 
 # ---------------------------------------------------------------------------
@@ -103,24 +147,18 @@ def agent_inform(
 ) -> AgentInformResponse:
     mac = _normalize_mac(payload.mac_address)
     bearer_secret = _extract_bearer(authorization)
+    existing = db.scalar(select(Device).where(Device.mac_address == mac))
 
-    site: Site | None = None
-    if payload.site_id:
-        site = db.get(Site, payload.site_id)
-    if site is None and payload.enrollment_token:
-        token_hash = _sha256(payload.enrollment_token)
-        site = db.scalar(select(Site).where(Site.enrollment_token_hash == token_hash))
-    if site is None:
+    id_site = db.get(Site, payload.site_id) if payload.site_id else None
+    token_site = (
+        _site_for_token(db, payload.enrollment_token) if payload.enrollment_token else None
+    )
+    if id_site is not None and token_site is not None and id_site.id != token_site.id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid site_id or enrollment_token.",
+            detail="site_id does not match the enrollment token.",
         )
 
-    existing = db.scalar(select(Device).where(Device.mac_address == mac))
-    token_valid = bool(
-        payload.enrollment_token
-        and secrets.compare_digest(site.enrollment_token_hash, _sha256(payload.enrollment_token))
-    )
     secret_valid = bool(
         existing
         and existing.device_secret_hash
@@ -128,11 +166,38 @@ def agent_inform(
         and secrets.compare_digest(existing.device_secret_hash, _sha256(bearer_secret))
     )
 
-    if not token_valid and not secret_valid:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication failed for agent inform.",
-        )
+    if existing is None:
+        # A first enrollment binds only to the site whose token matched.
+        if token_site is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid site_id or enrollment_token.",
+            )
+        site = token_site
+    else:
+        site = id_site or token_site
+        if site is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid site_id or enrollment_token.",
+            )
+        if site.id != existing.site_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Device is enrolled on a different site.",
+            )
+        token_valid = token_site is not None and token_site.id == existing.site_id
+        if existing.device_secret_hash:
+            if not secret_valid:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Device secret required for an enrolled device.",
+                )
+        elif not token_valid:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Pending device must inform with its own site enrollment token.",
+            )
 
     # Non-polluting loopback/HIL verification mode
     if payload.test_mode:
@@ -380,6 +445,17 @@ def update_device(
     if device is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
 
+    template: ConfigTemplate | None = None
+    if (
+        not payload.clear_template
+        and payload.template_id is not None
+        and payload.template_id != device.template_id
+    ):
+        template = _require_same_site_template(db, device, payload.template_id)
+    new_uplink = device.uplink_device_id
+    if payload.uplink_device_id is not None:
+        new_uplink = _validate_uplink_device(db, device.id, payload.uplink_device_id)
+
     config_changed = False
     if payload.hostname is not None and payload.hostname.strip() != device.hostname:
         device.hostname = payload.hostname.strip()
@@ -391,16 +467,11 @@ def update_device(
         if device.template_id is not None:
             device.template_id = None
             config_changed = True
-    elif payload.template_id is not None and payload.template_id != device.template_id:
-        tpl = db.get(ConfigTemplate, payload.template_id)
-        if tpl is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Config template not found")
-        device.template_id = tpl.id
+    elif template is not None:
+        device.template_id = template.id
         config_changed = True
     if payload.uplink_device_id is not None:
-        device.uplink_device_id = _validate_uplink_device(
-            db, device.id, payload.uplink_device_id
-        )
+        device.uplink_device_id = new_uplink
     if payload.uplink_type is not None:
         device.uplink_type = payload.uplink_type
     if payload.ip_address is not None:
@@ -437,19 +508,21 @@ def adopt_device(
     if device is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
 
+    template: ConfigTemplate | None = None
+    new_uplink: str | None = None
+    if payload and payload.template_id:
+        template = _require_same_site_template(db, device, payload.template_id)
+    if payload and payload.uplink_device_id:
+        new_uplink = _validate_uplink_device(db, device.id, payload.uplink_device_id)
+
     if payload and payload.role:
         device.role = payload.role
     if payload and payload.hostname:
         device.hostname = payload.hostname.strip()
-    if payload and payload.template_id:
-        tpl = db.get(ConfigTemplate, payload.template_id)
-        if tpl is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Config template not found")
-        device.template_id = tpl.id
+    if template is not None:
+        device.template_id = template.id
     if payload and payload.uplink_device_id:
-        device.uplink_device_id = _validate_uplink_device(
-            db, device.id, payload.uplink_device_id
-        )
+        device.uplink_device_id = new_uplink
     if payload and payload.uplink_type:
         device.uplink_type = payload.uplink_type
 
@@ -478,11 +551,10 @@ def push_device_config(
     if device is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
 
+    template: ConfigTemplate | None = None
     if payload and payload.template_id:
-        tpl = db.get(ConfigTemplate, payload.template_id)
-        if tpl is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Config template not found")
-        device.template_id = tpl.id
+        template = _require_same_site_template(db, device, payload.template_id)
+        device.template_id = template.id
 
     device.config_version_desired = max(device.config_version_desired, device.config_version_applied) + 1
     db.add(

@@ -16,7 +16,39 @@ log_msg() {
 }
 
 json_esc() {
-    printf '%s' "$1" | tr -d '\r\n\000' | sed 's/\\/\\\\/g; s/"/\\"/g'
+    # Escape every JSON string special and every C0 control (U+0000–U+001F).
+    # NUL cannot survive a shell variable; the awk map still covers it if a
+    # byte reaches awk. Newlines are records, so they are reinserted and escaped.
+    printf '%s' "$1" | awk '
+    BEGIN {
+        for (i = 0; i < 32; i++) {
+            map[sprintf("%c", i)] = sprintf("\\u%04x", i)
+        }
+        map["\\"] = "\\\\"
+        map["\""] = "\\\""
+        map["\b"] = "\\b"
+        map["\f"] = "\\f"
+        map["\n"] = "\\n"
+        map["\r"] = "\\r"
+        map["\t"] = "\\t"
+        ORS = ""
+    }
+    {
+        s = $0
+        if (NR > 1) {
+            s = "\n" s
+        }
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (c in map) {
+                printf "%s", map[c]
+            } else {
+                printf "%s", c
+            }
+        }
+    }
+    '
 }
 
 http_post_json() {
@@ -98,20 +130,26 @@ pull_and_apply_config() {
     cfg_json=$(http_get_auth "${ctrl_url}/api/v1/agent/config/${dev_id}" "$secret") || return 1
     cfg_ver=$(printf '%s' "$cfg_json" | jsonfilter -e '@.config_version' 2>/dev/null)
     cfg_sha=$(printf '%s' "$cfg_json" | jsonfilter -e '@.sha256' 2>/dev/null)
-    printf '%s' "$cfg_json" | jsonfilter -e '@.uci_batch' > /tmp/forge.batch 2>/dev/null || return 1
+    # jsonfilter appends a newline. Command substitution strips every trailing
+    # newline, then printf writes the single newline the compiler hashed.
+    batch=$(printf '%s' "$cfg_json" | jsonfilter -e '@.uci_batch') || return 1
+    [ -n "$batch" ] || return 1
+    printf '%s\n' "$batch" > /tmp/forge.batch || return 1
 
     ver_num="${cfg_ver:-$desired}"
     case "$ver_num" in ''|*[!0-9]*) ver_num=0 ;; esac
     safe_dev=$(json_esc "$dev_id")
 
-    if [ -n "$cfg_sha" ] && command -v sha256sum >/dev/null 2>&1; then
-        actual_sha=$(sha256sum /tmp/forge.batch | awk '{print $1}')
-        if [ "$actual_sha" != "$cfg_sha" ]; then
-            log_msg "Config SHA-256 mismatch; aborting apply"
-            ack_p=$(printf '{"device_id":"%s","config_version_applied":%s,"status":"error","error_detail":"SHA-256 mismatch"}' "$safe_dev" "$ver_num")
-            http_post_json "${ctrl_url}/api/v1/agent/ack" "$ack_p" "$secret" >/dev/null 2>&1 || true
-            return 1
-        fi
+    if [ -z "$cfg_sha" ] || ! command -v sha256sum >/dev/null 2>&1; then
+        log_msg "Config digest or sha256sum missing; refusing to apply"
+        return 1
+    fi
+    actual_sha=$(sha256sum /tmp/forge.batch | awk '{print $1}')
+    if [ "$actual_sha" != "$cfg_sha" ]; then
+        log_msg "Config SHA-256 mismatch; aborting apply"
+        ack_p=$(printf '{"device_id":"%s","config_version_applied":%s,"status":"error","error_detail":"SHA-256 mismatch"}' "$safe_dev" "$ver_num")
+        http_post_json "${ctrl_url}/api/v1/agent/ack" "$ack_p" "$secret" >/dev/null 2>&1 || true
+        return 1
     fi
 
     apply_uci_with_rollback /tmp/forge.batch "$ctrl_url"
@@ -189,12 +227,16 @@ send_inform() {
     return 0
 }
 
-if [ "$ONCE" -eq 1 ]; then
-    send_inform
-    exit $?
-fi
-
-while true; do
-    send_inform || log_msg "Inform failed; retrying in 30s"
-    sleep 30
-done
+# Running the file starts the agent. Sourcing it (tests) only defines functions.
+case "$0" in
+    *forge-agent.sh)
+        if [ "$ONCE" -eq 1 ]; then
+            send_inform
+            exit $?
+        fi
+        while true; do
+            send_inform || log_msg "Inform failed; retrying in 30s"
+            sleep 30
+        done
+        ;;
+esac

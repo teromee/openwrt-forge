@@ -42,6 +42,10 @@ import {
 import { BuildOptionsModal } from "./BuildOptionsModal";
 import { BuildProgressCard } from "./BuildProgressCard";
 import { ConflictDiffPanel } from "./ConflictDiffPanel";
+import {
+  disabledServicesAfterRoleChange,
+  profileSelectionFromDevice,
+} from "../utils/builderLogic";
 import { SecretInput } from "./SecretInput";
 
 interface Props {
@@ -201,6 +205,7 @@ export function SimpleWizard({
   const [buildError, setBuildError] = useState<string | null>(null);
   const [activeBuild, setActiveBuild] = useState<FirmwareBuild | null>(null);
   const [showBuildModal, setShowBuildModal] = useState(false);
+  const [pendingProfileDevice, setPendingProfileDevice] = useState<TohDevice | null>(null);
 
   useEffect(() => {
     setStepError(null);
@@ -307,22 +312,41 @@ export function SimpleWizard({
     }
   }
 
-  function selectTohDevice(dev: TohDevice) {
-    const slug = `${dev.brand}_${dev.model}${dev.version ? `-${dev.version}` : ""}`
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/-+/g, "-");
+  function applyTohDevice(dev: TohDevice, profile: string) {
     const label = `${dev.brand} ${dev.model} ${dev.version}`.trim();
+    const warnings = [...dev.warnings];
+    if (!profile) {
+      warnings.push(
+        "No reviewed OpenWrt profile id for this device. Search did not invent a profile slug.",
+      );
+    }
     setDraft((prev) => ({
       ...prev,
       target: dev.subtarget ? `${dev.target}/${dev.subtarget}` : dev.target,
-      profile: slug,
+      profile,
       deviceLabel: label,
       deviceFlashMb: dev.flash_mb,
-      hardwareWarnings: dev.warnings,
+      hardwareWarnings: warnings,
     }));
     setTohQuery(label);
     setTohFocused(false);
+  }
+
+  function selectTohDevice(dev: TohDevice) {
+    const choice = profileSelectionFromDevice(dev);
+    if (choice.requiresChoice) {
+      applyTohDevice(dev, "");
+      setPendingProfileDevice(dev);
+      return;
+    }
+    setPendingProfileDevice(null);
+    applyTohDevice(dev, choice.profile);
+  }
+
+  function chooseProfileCandidate(profile: string) {
+    if (!pendingProfileDevice) return;
+    applyTohDevice(pendingProfileDevice, profile);
+    setPendingProfileDevice(null);
   }
 
   function handleNextStep() {
@@ -445,7 +469,12 @@ export function SimpleWizard({
                       role: r.id,
                       hostname: `forge-${r.id.replace("_", "-")}-01`,
                       lanProto: r.routing_enabled ? "static" : "dhcp",
-                      disabledServices: r.disabled_services,
+                      disabledServices: disabledServicesAfterRoleChange(
+                        prev.role,
+                        r.id,
+                        prev.disabledServices,
+                        roles,
+                      ),
                     }))
                   }
                   className={`flex flex-col justify-between rounded-xl border p-4 text-left transition ${
@@ -572,14 +601,49 @@ export function SimpleWizard({
                         {dev.target}/{dev.subtarget}
                       </span>
                     </div>
-                    <div className="font-mono text-[11px] text-slate-400">
-                      {dev.flash_mb ?? "?"}MB Flash / {dev.ram_mb ?? "?"}MB RAM
+                    <div className="text-right font-mono text-[11px] text-slate-400">
+                      <div>
+                        {dev.flash_mb ?? "?"}MB Flash / {dev.ram_mb ?? "?"}MB RAM
+                      </div>
+                      <div className="text-[10px] text-indigo-300">
+                        {dev.profile_verified && dev.profile_id
+                          ? dev.profile_id
+                          : dev.profile_candidates.length > 1
+                            ? "choose profile"
+                            : "unverified"}
+                      </div>
                     </div>
                   </button>
                 ))}
               </div>
             )}
           </div>
+
+          {pendingProfileDevice && pendingProfileDevice.profile_candidates.length > 1 && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3">
+              <p className="text-xs text-amber-100">
+                {pendingProfileDevice.brand} {pendingProfileDevice.model} has more than one
+                OpenWrt installation layout. Choose a profile before building. A generated slug
+                will not be submitted.
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {pendingProfileDevice.profile_candidates.map((candidate) => (
+                  <button
+                    key={candidate}
+                    type="button"
+                    onClick={() => chooseProfileCandidate(candidate)}
+                    className={`rounded-lg border px-3 py-1.5 font-mono text-xs transition ${
+                      draft.profile === candidate
+                        ? "border-amber-300 bg-amber-400/20 text-amber-50"
+                        : "border-amber-500/40 bg-slate-950 text-amber-100 hover:border-amber-300"
+                    }`}
+                  >
+                    {candidate}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="grid gap-3 md:grid-cols-3">
             <div className="md:col-span-2">

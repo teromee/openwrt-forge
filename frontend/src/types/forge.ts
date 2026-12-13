@@ -40,6 +40,9 @@ export interface TohDevice {
   comments: string;
   installation_method: string;
   recovery_method: string;
+  profile_id: string | null;
+  profile_candidates: string[];
+  profile_verified: boolean;
   score: number;
   warnings: string[];
 }

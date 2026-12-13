@@ -5,6 +5,12 @@ from pathlib import Path
 
 import pytest
 
+from app.config import settings
+
+# The API lifespan opens the import-time SQLite file. Create its directory so a
+# clean checkout can run the suite before anyone has started the server.
+settings.ensure_dirs()
+
 SAMPLE_TOH_JSON = {
     "columns": [
         "brand",

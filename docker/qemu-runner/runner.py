@@ -193,6 +193,35 @@ def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
+def classify_preview_failure(exc: BaseException) -> str | None:
+    """Map a preview-task exception to a stored error.
+
+    ``None`` means the exception must propagate. Cancellation is not a failed boot.
+    """
+    if isinstance(exc, asyncio.CancelledError):
+        return None
+    if isinstance(exc, EOFError):
+        return f"Image decompression failed: {exc}"
+    if isinstance(exc, gzip.BadGzipFile):
+        return f"Image decompression failed: {exc}"
+    if isinstance(exc, (OSError, RuntimeError, TimeoutError, ValueError, urllib.error.URLError)):
+        return str(exc)
+    return f"Unexpected preview failure: {type(exc).__name__}: {exc}"
+
+
+async def _terminate_child(proc: asyncio.subprocess.Process | None) -> None:
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+    except (ProcessLookupError, TimeoutError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
 def _prepare_working_image(src: Path, work_dir: Path) -> Path:
     dest = work_dir / "disk.img"
     if src.suffix == ".gz":
@@ -522,19 +551,17 @@ class PreviewManager:
                 self.log_lines = (self.log_lines + [line])[-120:]
         except asyncio.CancelledError:
             raise
-        except (OSError, RuntimeError, TimeoutError, ValueError, urllib.error.URLError) as exc:
-            if self.proc is not None and self.proc.returncode is None:
-                try:
-                    self.proc.terminate()
-                    await asyncio.wait_for(self.proc.wait(), timeout=5.0)
-                except (ProcessLookupError, TimeoutError):
-                    self.proc.kill()
+        except Exception as exc:
+            message = classify_preview_failure(exc)
+            if message is None:
+                raise
+            await _terminate_child(self.proc)
             self.proc = None
             self.status = "error"
             self.stage = "error"
             self.progress_pct = 100
-            self.error = str(exc)
-            self.log_lines.append(f"[preview] Error: {exc}")
+            self.error = message
+            self.log_lines.append(f"[preview] Error: {message}")
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
             if self.tmp_dir == work_dir:

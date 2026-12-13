@@ -5,7 +5,7 @@
 [![Frontend](https://img.shields.io/badge/React%2019-Vite%20%2B%20Tailwind%20v4-61DAFB?logo=react&logoColor=black)](./frontend)
 [![Verification](https://img.shields.io/badge/Pre--Flight-Docker%20QEMU%20%2B%20Live%20LuCI-7C3AED)](./docker/qemu-runner)
 [![MCP Server](https://img.shields.io/badge/FastMCP-16%20Tools%20%7C%205%20Resources-4F46E5)](./mcp-server)
-[![Tests](https://img.shields.io/badge/pytest-48%20passing-10B981)](./backend/tests)
+[![Tests](https://img.shields.io/badge/pytest-61%20passing-10B981)](./backend/tests)
 
 **OpenWrt Forge & Fleet Controller** is a self-hosted Docker Compose platform that turns off-the-shelf OpenWrt routers, access points, and mesh nodes into UniFi-style managed network infrastructure.
 
@@ -169,7 +169,7 @@ openwrt-forge/
 │   │   ├── schemas/                 # Strict Pydantic v2 models & shell-safe validators
 │   │   └── services/                # ToH sync, ASU client, apk/opkg parser, conflict resolver,
 │   │                                # UCI generator, build & QEMU orchestrators, config compiler
-│   └── tests/                       # 48 unit & integration tests (pytest + httpx MockTransport)
+│   └── tests/                       # 61 unit & integration tests (pytest + httpx MockTransport)
 ├── docker/qemu-runner/              # Headless QEMU x86_64/aarch64 harness, socat bridge & LuCI preview
 ├── frontend/                        # React 19 + TypeScript + Vite 6 + Tailwind CSS v4 SPA
 └── mcp-server/                      # Standalone FastMCP server (Streamable HTTP + stdio)
@@ -187,7 +187,7 @@ python -m venv .venv
 # Windows: .\.venv\Scripts\activate   |   Linux/macOS: source .venv/bin/activate
 pip install -e ".[dev]"
 
-# Run full test suite (48 tests)
+# Run full test suite (61 tests)
 pytest -v
 
 # Lint backend, QEMU runner, and MCP server
@@ -199,7 +199,7 @@ ruff check app tests ../docker/qemu-runner/runner.py ../mcp-server/server.py
 ```bash
 cd frontend
 npm install
-npm run dev      # Local dev server on http://localhost:5173 (proxies /api to :8000)
+npm run dev      # Local dev server on http://localhost:3000 (proxies /api to :8000)
 npm run build    # TypeScript typecheck + production bundle
 ```
 

@@ -117,7 +117,13 @@ class Device(Base):
 
     site: Mapped[Site] = relationship(back_populates="devices")
     template: Mapped[ConfigTemplate | None] = relationship(back_populates="devices")
-    events: Mapped[list[AdoptionEvent]] = relationship(back_populates="device", cascade="all, delete-orphan")
+    # adoption_events are append-only. The FK is ON DELETE SET NULL, so deleting
+    # a device detaches the audit row instead of erasing it. passive_deletes lets
+    # SQLite apply that action; delete-orphan would remove the history in the ORM.
+    events: Mapped[list[AdoptionEvent]] = relationship(
+        back_populates="device",
+        passive_deletes=True,
+    )
 
 
 class QemuRun(Base):
