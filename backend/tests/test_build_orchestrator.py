@@ -49,7 +49,14 @@ async def test_execute_asu_build_downloads_and_verifies_sha256(tmp_path: Path) -
         if request.method == "POST" and request.url.path == "/api/v1/build":
             body = json.loads(request.content.decode("utf-8"))
             assert body["diff_packages"] is False
-            assert "-wpad-basic-mbedtls" in body["packages"]
+            packages = body["packages"]
+            # ImageBuilder delta: additions and -pkg exclusions, not the full kept set.
+            assert "-wpad-basic-mbedtls" in packages
+            assert "wpad-mesh-mbedtls" in packages
+            assert "base-files" not in packages
+            positive = {pkg for pkg in packages if not str(pkg).startswith("-")}
+            negative = {str(pkg)[1:] for pkg in packages if str(pkg).startswith("-")}
+            assert positive.isdisjoint(negative)
             return httpx.Response(202, json={"request_hash": "hash123", "detail": "queued"})
         if request.method == "GET" and request.url.path == "/api/v1/build/hash123":
             poll_calls["count"] += 1

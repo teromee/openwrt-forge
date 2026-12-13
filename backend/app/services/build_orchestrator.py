@@ -85,6 +85,13 @@ def artifact_matches_selected_types(
     return any(tok.strip().lower() in haystack for tok in selected_types if tok.strip())
 
 
+ASU_UCI_DEFAULTS_MAX_BYTES = 20480
+
+
+class UciDefaultsTooLargeError(ValueError):
+    """Raised when a queued UCI defaults script exceeds the ASU byte cap."""
+
+
 class HardConflictError(ValueError):
     """Raised when a firmware build request has unresolved mutually exclusive packages."""
 
@@ -150,6 +157,11 @@ class BuildOrchestrator:
         self.max_polls = max_polls
 
     def create_build_record(self, db: Session, payload: FirmwareBuildCreate) -> FirmwareBuild:
+        # Forge's diff_packages=True emits additions plus -removals. That list is
+        # what OpenWrt ASU expects when its own diff_packages flag is false:
+        # asu/build.py passes the list straight to ImageBuilder PACKAGES=, which
+        # applies the delta on top of profile defaults. ASU diff_packages=true
+        # would treat the list as a full replacement and drop unnamed defaults.
         resolution = self.resolver.resolve(
             PackageResolveRequest(
                 openwrt_version=payload.openwrt_version,
@@ -172,19 +184,28 @@ class BuildOrchestrator:
             )
 
         uci_script: str | None = None
+        uci_cap = ASU_UCI_DEFAULTS_MAX_BYTES
         if payload.custom_uci_defaults is not None:
             uci_script = payload.custom_uci_defaults.replace("\r\n", "\n")
+            self._reject_oversized_uci(uci_script, uci_cap)
             adoption_enabled = bool(
                 re.search(r"option\s+enrollment_token\s+['\"]?[^\s'\"]+", uci_script)
             )
+            report["uci_size_bytes"] = len(uci_script.encode("utf-8"))
+            report["uci_fits_asu_limit"] = True
         elif payload.uci_config is not None:
             generated = self.uci_generator.generate(payload.uci_config)
             uci_script = generated.script
+            self._reject_oversized_uci(uci_script, uci_cap)
             adoption_enabled = bool(payload.uci_config.adoption.is_enabled)
-            report["uci_size_bytes"] = generated.size_bytes
-            report["uci_fits_asu_limit"] = generated.fits_asu_limit
+            report["uci_size_bytes"] = len(uci_script.encode("utf-8"))
+            report["uci_fits_asu_limit"] = True
             if generated.warnings:
-                report["uci_warnings"] = generated.warnings
+                report["uci_warnings"] = [
+                    warning
+                    for warning in generated.warnings
+                    if "exceeding ASU" not in warning
+                ]
         else:
             adoption_enabled = False
 
@@ -215,6 +236,14 @@ class BuildOrchestrator:
         db.commit()
         db.refresh(build)
         return build
+
+    @staticmethod
+    def _reject_oversized_uci(script: str, cap: int) -> None:
+        size = len(script.encode("utf-8"))
+        if size > cap:
+            raise UciDefaultsTooLargeError(
+                f"UCI defaults script is {size} UTF-8 bytes, exceeding the {cap}-byte ASU limit."
+            )
 
     @staticmethod
     def _record_progress(
@@ -264,6 +293,8 @@ class BuildOrchestrator:
                 "version": build.openwrt_version,
                 "target": build.target,
                 "profile": build.profile,
+                # False on purpose. resolved_packages_json is an ImageBuilder
+                # delta (additions and -pkg exclusions), not a full package set.
                 "packages": list(build.resolved_packages_json),
                 "diff_packages": False,
             }

@@ -90,6 +90,13 @@ FALLBACK_PACKAGE_SIZE_KB: dict[str, int] = {
 
 DEFAULT_UNKNOWN_PACKAGE_KB = 64
 
+_BATMAN_PACKAGES = {
+    "kmod-batman-adv",
+    "batctl-full",
+    "batctl-default",
+    "batctl-tiny",
+}
+
 
 def _dedupe_preserve_order(items: list[str]) -> list[str]:
     seen: set[str] = set()
@@ -185,6 +192,14 @@ class ConflictResolver:
 
         user_add_set = set(user_adds)
         user_remove_set = set(user_removes)
+        # The same package cannot be installed and excluded. Drop it from both
+        # sides so the ASU list never contains pkg and -pkg together.
+        contradictory = user_add_set & user_remove_set
+        if contradictory:
+            user_adds = [pkg for pkg in user_adds if pkg not in contradictory]
+            user_removes = [pkg for pkg in user_removes if pkg not in contradictory]
+            user_add_set = set(user_adds)
+            user_remove_set = set(user_removes)
 
         # Merge role + user intent (explicit user intent overrides role preset)
         effective_requested = _dedupe_preserve_order(
@@ -197,6 +212,30 @@ class ConflictResolver:
 
         # Step 1: Detect Hard Conflicts among explicitly requested packages
         hard_conflicts: list[HardConflict] = []
+        for pkg in sorted(contradictory):
+            if pkg in _BATMAN_PACKAGES:
+                reason = (
+                    f"Package '{pkg}' is both requested and explicitly removed. "
+                    "Disable BATMAN-adv or retain its packages."
+                )
+                options = [
+                    "Disable BATMAN-adv so its packages stay removed",
+                    f"Retain {pkg} and drop the explicit removal",
+                ]
+            else:
+                reason = f"Package '{pkg}' is both requested and explicitly removed."
+                options = [
+                    f"Keep {pkg} and drop the explicit removal",
+                    f"Remove {pkg} and drop it from packages to add",
+                ]
+            hard_conflicts.append(
+                HardConflict(
+                    package_a=pkg,
+                    package_b=f"-{pkg}",
+                    reason=reason,
+                    options=options,
+                )
+            )
         for idx, pkg_a in enumerate(effective_requested):
             for pkg_b in effective_requested[idx + 1 :]:
                 reason = self.find_conflict_reason(pkg_a, pkg_b, pkg_index)
@@ -286,6 +325,26 @@ class ConflictResolver:
             )
         else:
             final_asu_packages = _dedupe_preserve_order(keeping + adding)
+
+        positive_names = {pkg for pkg in final_asu_packages if not pkg.startswith("-")}
+        negative_names = {pkg[1:] for pkg in final_asu_packages if pkg.startswith("-")}
+        overlap = positive_names & negative_names
+        if overlap:
+            for pkg in sorted(overlap):
+                hard_conflicts.append(
+                    HardConflict(
+                        package_a=pkg,
+                        package_b=f"-{pkg}",
+                        reason=f"Package '{pkg}' would be both installed and removed.",
+                        options=[
+                            f"Keep {pkg} and drop the explicit removal",
+                            f"Remove {pkg} and drop it from packages to add",
+                        ],
+                    )
+                )
+            final_asu_packages = [
+                pkg for pkg in final_asu_packages if pkg.lstrip("-") not in overlap
+            ]
 
         # Step 6: Compute flash footprint estimate & warnings
         estimated_added_kb = sum(
