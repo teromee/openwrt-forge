@@ -1,3 +1,4 @@
+import { effectiveAddPackages } from "../utils/builderLogic";
 import type {
   AdoptionEventRecord,
   BuilderDraftState,
@@ -284,15 +285,7 @@ export function listFleetEvents(opts?: {
 }
 
 export function getEffectiveAddPackages(draft: BuilderDraftState): string[] {
-  const effectiveAdds = [...draft.addPackages];
-  if (
-    (draft.role === "mesh_node" || draft.role === "mesh_router") &&
-    draft.useBatmanAdv
-  ) {
-    if (!effectiveAdds.includes("kmod-batman-adv")) effectiveAdds.push("kmod-batman-adv");
-    if (!effectiveAdds.includes("batctl-full")) effectiveAdds.push("batctl-full");
-  }
-  return effectiveAdds;
+  return effectiveAddPackages(draft);
 }
 
 export function createBuild(
