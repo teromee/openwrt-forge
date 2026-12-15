@@ -64,8 +64,9 @@ export function SitesPanel({
   const [saving, setSaving] = useState(false);
   const [busyDeviceId, setBusyDeviceId] = useState<string | null>(null);
 
-  // Inline edit state for clicking/editing an existing site
+  // Inline edit & delete confirmation state
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [confirmDeleteSiteId, setConfirmDeleteSiteId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editUrl, setEditUrl] = useState("");
   const [editCountry, setEditCountry] = useState("US");
@@ -138,6 +139,7 @@ export function SitesPanel({
     try {
       await deleteSite(siteId);
       if (editingId === siteId) setEditingId(null);
+      if (confirmDeleteSiteId === siteId) setConfirmDeleteSiteId(null);
       onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete site");
@@ -252,8 +254,11 @@ export function SitesPanel({
                   </code>
                   <button
                     type="button"
-                    onClick={() => {
-                      void copyToClipboard(revealedToken.enrollment_token);
+                    onClick={async () => {
+                      const ok = await copyToClipboard(revealedToken.enrollment_token);
+                      if (!ok) {
+                        setError("Clipboard write blocked by browser. Copy the enrollment token manually.");
+                      }
                     }}
                     className="inline-flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1.5 text-slate-200 hover:bg-slate-700"
                   >
@@ -377,13 +382,45 @@ export function SitesPanel({
                         </div>
                         <button
                           type="button"
-                          onClick={() => handleDelete(site.id)}
+                          onClick={() => setConfirmDeleteSiteId(site.id)}
                           className="rounded p-1.5 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
                           title="Delete site"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
                       </div>
+
+                      {confirmDeleteSiteId === site.id && (
+                        <div className="space-y-2 rounded-lg border border-rose-500/40 bg-rose-950/30 p-2.5 text-xs text-rose-200">
+                          <div>
+                            Delete site &ldquo;{site.name}&rdquo;? This will also remove{" "}
+                            <strong className="text-rose-100">
+                              {devices.filter((d) => d.site_id === site.id).length} device(s)
+                            </strong>{" "}
+                            and{" "}
+                            <strong className="text-rose-100">
+                              {templates.filter((t) => t.site_id === site.id).length} template(s)
+                            </strong>
+                            . Historical adoption events are preserved.
+                          </div>
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteSiteId(null)}
+                              className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(site.id)}
+                              className="rounded bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+                            >
+                              Confirm Delete Site
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       <div className="flex flex-wrap gap-2 border-t border-slate-800 pt-2.5 text-xs">
                         <button
@@ -402,7 +439,12 @@ export function SitesPanel({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onUseInBuilder(site, site.enrollment_token ?? undefined)}
+                          onClick={() =>
+                            onUseInBuilder(
+                              site,
+                              revealedToken?.id === site.id ? revealedToken.enrollment_token : undefined
+                            )
+                          }
                           className="ml-auto inline-flex items-center gap-1 rounded bg-indigo-600/20 px-2.5 py-1 font-medium text-indigo-300 hover:bg-indigo-600/30"
                         >
                           <Wand2 className="h-3 w-3" /> Use in Builder

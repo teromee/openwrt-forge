@@ -117,7 +117,7 @@ class Device(Base):
 
     site: Mapped[Site] = relationship(back_populates="devices")
     template: Mapped[ConfigTemplate | None] = relationship(back_populates="devices")
-    events: Mapped[list[AdoptionEvent]] = relationship(back_populates="device", cascade="all, delete-orphan")
+    events: Mapped[list[AdoptionEvent]] = relationship(back_populates="device", passive_deletes=True)
 
 
 class QemuRun(Base):

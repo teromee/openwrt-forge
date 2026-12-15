@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 from collections import defaultdict
@@ -12,8 +13,11 @@ import httpx
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import FirmwareBuild, QemuRun
-from app.schemas.enums import QemuRunStatus
+from app.schemas.enums import BuildEngine, QemuRunStatus
 from app.schemas.qemu import QemuRunCreate
+from app.security import extract_enrollment_token_from_uci, sanitize_uci_for_shadow_build
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _HW_PACKAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^-?kmod-(ath|mt76|mt79|brcm|iwl|rt2|qca|mwifiex|rtl|b43|carl9170)"),
@@ -204,7 +208,14 @@ class QemuOrchestrator:
         preview_state: dict[str, Any],
         asu_http_client: httpx.AsyncClient | None = None,
         runner_http_client: httpx.AsyncClient | None = None,
+        request_id: str | None = None,
     ) -> None:
+        def _owns() -> bool:
+            return request_id is None or preview_state.get("request_id") == request_id
+
+        if not _owns():
+            return
+
         qemu_target = "x86/64" if qemu_arch == "x86_64" else "armsr/armv8"
         owns_asu = asu_http_client is None
         owns_runner = runner_http_client is None
@@ -215,19 +226,26 @@ class QemuOrchestrator:
                 build = db.get(FirmwareBuild, build_id)
                 if build is None:
                     raise LookupError(f"Firmware build '{build_id}' not found.")
+                build_engine = build.engine
                 cached = self.find_cached_shadow_image(build, qemu_target, qemu_arch)
                 shadow_pkgs, _ = filter_packages_for_qemu(list(build.resolved_packages_json or []))
                 openwrt_version = build.openwrt_version
                 uci_script = build.uci_defaults_script
 
+            if not _owns():
+                return
+
             if cached is not None:
                 image_path = cached
+            elif build_engine == BuildEngine.LOCAL_IMAGEBUILDER.value:
+                raise RuntimeError("Local ImageBuilder build cannot fall back to remote ASU.")
             else:
                 preview_state.update(
                     {
                         "active": True,
                         "status": "building_test_image",
                         "build_id": build_id,
+                        "qemu_arch": qemu_arch,
                         "error": None,
                     }
                 )
@@ -242,6 +260,9 @@ class QemuOrchestrator:
                     http_client=asu_client,
                 )
 
+            if not _owns():
+                return
+
             resp = await runner_client.post(
                 f"{self.qemu_runner_url}/preview/start",
                 json={
@@ -253,19 +274,33 @@ class QemuOrchestrator:
                 },
             )
             resp.raise_for_status()
-            # Hand off status polling to qemu-runner ONLY after /preview/start succeeds
-            preview_state.update(
-                {"active": False, "status": "booting", "build_id": build_id, "error": None}
-            )
-        except (httpx.HTTPError, RuntimeError, TimeoutError, ValueError, LookupError, OSError) as exc:
+            if not _owns():
+                try:
+                    await runner_client.post(f"{self.qemu_runner_url}/preview/stop")
+                except httpx.HTTPError:
+                    pass
+                return
+            # Hand off status polling to qemu-runner ONLY after /preview/start succeeds and request still owns preview
             preview_state.update(
                 {
-                    "active": True,
-                    "status": "error",
+                    "active": False,
+                    "status": "booting",
                     "build_id": build_id,
-                    "error": str(exc),
+                    "qemu_arch": qemu_arch,
+                    "error": None,
                 }
             )
+        except (httpx.HTTPError, RuntimeError, TimeoutError, ValueError, LookupError, OSError) as exc:
+            if _owns():
+                preview_state.update(
+                    {
+                        "active": True,
+                        "status": "error",
+                        "build_id": build_id,
+                        "qemu_arch": qemu_arch,
+                        "error": str(exc),
+                    }
+                )
         finally:
             if owns_asu:
                 await asu_client.aclose()
@@ -299,8 +334,9 @@ class QemuOrchestrator:
             "packages": shadow_packages,
             "diff_packages": False,
         }
-        if uci_defaults_script:
-            asu_payload["defaults"] = uci_defaults_script
+        safe_defaults = sanitize_uci_for_shadow_build(uci_defaults_script)
+        if safe_defaults:
+            asu_payload["defaults"] = safe_defaults
 
         resp = await http_client.post(f"{self.asu_base_url}/api/v1/build", json=asu_payload)
         if resp.status_code not in (200, 202):
@@ -342,6 +378,12 @@ class QemuOrchestrator:
             raise RuntimeError("ASU shadow build did not produce a bootable .img/.img.gz disk image.")
 
         orig_name = Path(str(chosen["name"])).name
+        expected_sha = str(chosen.get("sha256", "")).lower().strip()
+        if not _SHA256_HEX_RE.match(expected_sha):
+            raise ValueError(
+                f"ASU shadow image metadata missing valid 64-hex SHA-256 digest for {orig_name}; "
+                "refusing to boot unverified shadow image."
+            )
         dl_url = (
             f"{self.asu_base_url}/store/{bin_dir}/{orig_name}"
             if bin_dir
@@ -349,6 +391,13 @@ class QemuOrchestrator:
         )
         art_resp = await http_client.get(dl_url)
         art_resp.raise_for_status()
+
+        actual_sha = hashlib.sha256(art_resp.content).hexdigest().lower()
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"SHA-256 mismatch for QEMU shadow image {orig_name}: "
+                f"expected {expected_sha}, got {actual_sha}"
+            )
 
         out_dir = self.builds_dir / build_id
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -380,6 +429,7 @@ class QemuOrchestrator:
             openwrt_version = build.openwrt_version
             uci_script = build.uci_defaults_script
             build_id = build.id
+            build_engine = build.engine
             report = dict(build.conflict_report_json or {})
             disabled_services = list(report.get("disabled_services", []))
             run_opts = dict(run.checks_json or {})
@@ -408,6 +458,8 @@ class QemuOrchestrator:
                         "line": f"[qemu] Reusing cached {qemu_target} image for build {build_id[:8]}: {image_path.name}",
                     },
                 )
+            elif build_engine == BuildEngine.LOCAL_IMAGEBUILDER.value:
+                raise RuntimeError("Local ImageBuilder build cannot fall back to remote ASU.")
             else:
                 with session_factory() as db:
                     r = db.get(QemuRun, run_id)
@@ -432,6 +484,10 @@ class QemuOrchestrator:
                     r.console_log_path = str(log_path)
                     db.commit()
 
+            adoption_test_token = (
+                extract_enrollment_token_from_uci(uci_script) if run_adoption_check else None
+            ) or ""
+
             runner_req = {
                 "run_id": run_id,
                 "image_path": str(image_path),
@@ -441,6 +497,7 @@ class QemuOrchestrator:
                 "removed_packages": removed_packages,
                 "disabled_services": disabled_services,
                 "run_adoption_check": run_adoption_check,
+                "adoption_test_token": adoption_test_token,
                 "timeout_sec": timeout_sec,
                 "log_path": str(log_path),
             }

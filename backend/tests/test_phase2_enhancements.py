@@ -152,7 +152,7 @@ def test_sites_edit_rotate_and_controller_adoption_flow(tmp_path: Path) -> None:
             assert edited.json()["name"] == "Lab Site Renamed"
             assert edited.json()["controller_url"] == "http://10.0.0.5:8000"
 
-            # Rotate token & verify GET /api/v1/sites returns enrollment_token for Step 4 auto-fill
+            # Rotate token & verify GET /api/v1/sites omits enrollment_token
             rotated = client.post(f"/api/v1/sites/{site_id}/rotate-token")
             assert rotated.status_code == 200
             new_token = rotated.json()["enrollment_token"]
@@ -160,7 +160,7 @@ def test_sites_edit_rotate_and_controller_adoption_flow(tmp_path: Path) -> None:
 
             listed = client.get("/api/v1/sites")
             assert listed.status_code == 200
-            assert listed.json()[0]["enrollment_token"] == new_token
+            assert "enrollment_token" not in listed.json()[0]
 
             # Test-mode inform does not pollute devices
             test_inf = client.post(
@@ -271,9 +271,25 @@ def test_uci_generator_sets_router_admin_username_and_password() -> None:
             admin_password="StrongPassword123!",
         )
     )
-    assert "passwd root" in res.script
+    assert "passwd root" not in res.script
     assert "passwd netadmin" in res.script
+    assert "netadmin:x:1000:1000:" in res.script or "printf '%s:x:1000:1000:" in res.script
     assert "rpcd.forge_admin.username=netadmin" in res.script or "rpcd.forge_admin.username='netadmin'" in res.script
+    assert "rpcd.forge_admin.read='*'" not in res.script
+    assert "rpcd.forge_admin.write='*'" not in res.script
+
+    res_both = svc.generate(
+        UciGenerateRequest(
+            role=DeviceRole.SMART_AP,
+            admin_username="netadmin",
+            admin_password="AdminPassword123!",
+            root_password="RootPassword456!",
+        )
+    )
+    assert "passwd root" in res_both.script
+    assert "passwd netadmin" in res_both.script
+    assert "RootPassword456!" in res_both.script
+    assert "AdminPassword123!" in res_both.script
 
 
 def test_artifact_matches_selected_image_types() -> None:

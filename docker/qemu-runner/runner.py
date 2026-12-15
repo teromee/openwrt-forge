@@ -4,11 +4,13 @@ import asyncio
 import gzip
 import json
 import re
+import shlex
 import shutil
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -29,6 +31,7 @@ class QemuExecRequest(BaseModel):
     removed_packages: list[str] = Field(default_factory=list)
     disabled_services: list[str] = Field(default_factory=list)
     run_adoption_check: bool = True
+    adoption_test_token: str = ""
     timeout_sec: int = Field(default=180, ge=30, le=600)
     log_path: str | None = None
 
@@ -136,6 +139,9 @@ def evaluate_package_audit(
     removed_packages: list[str],
 ) -> tuple[bool, str]:
     installed = _extract_installed_pkg_names(installed_output)
+    if not installed:
+        return False, "Inconclusive: package manager returned no installed package data."
+
     missing = [p for p in expected_packages if p and p not in installed]
     still_present = [p for p in removed_packages if p and p in installed]
 
@@ -162,6 +168,7 @@ def evaluate_service_state(
         return False, "/usr/bin/forge-agent is missing or not executable."
 
     running_services: set[str] = set()
+    parsed_valid = False
     try:
         # Extract JSON object from serial output if present
         start = service_list_output.find("{")
@@ -169,12 +176,16 @@ def evaluate_service_state(
         if start != -1 and end > start:
             parsed = json.loads(service_list_output[start : end + 1])
             if isinstance(parsed, dict):
+                parsed_valid = True
                 for svc_name, svc_data in parsed.items():
                     instances = (svc_data or {}).get("instances", {})
                     if any(inst.get("running") for inst in instances.values() if isinstance(inst, dict)):
                         running_services.add(svc_name)
     except json.JSONDecodeError:
         pass
+
+    if not parsed_valid:
+        return False, "Inconclusive: ubus service list returned no valid JSON output."
 
     unexpected_running = [s for s in disabled_services if s in running_services]
     if unexpected_running:
@@ -243,10 +254,15 @@ def _probe_http_ready(port: int) -> tuple[bool, str]:
     req = urllib.request.Request(f"http://127.0.0.1:{port}/cgi-bin/luci/", method="GET")
     try:
         with opener.open(req, timeout=2.0) as resp:
-            return True, f"HTTP {resp.status}"
+            body = resp.read(4096).decode("utf-8", errors="replace").lower()
+            headers_str = " ".join(f"{k}:{v}" for k, v in resp.headers.items()).lower()
+            if "luci" in body or "openwrt" in body or "luci" in headers_str or "openwrt" in headers_str:
+                return True, f"HTTP {resp.status}"
+            return False, f"HTTP {resp.status} (non-LuCI response)"
     except urllib.error.HTTPError as exc:
-        # 301/302/401/403 all prove LuCI/uhttpd answered cleanly over HTTP
-        return True, f"HTTP {exc.code}"
+        if exc.code in (301, 302, 303, 307, 308, 401, 403):
+            return True, f"HTTP {exc.code}"
+        return False, f"HTTP {exc.code}"
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         return False, str(exc)
 
@@ -298,6 +314,13 @@ class PreviewManager:
         task_active = self.task is not None and not self.task.done()
         proc_running = self.proc is not None and self.proc.returncode is None
         running = task_active or proc_running
+        if self.task is not None and self.task.done() and not self.task.cancelled():
+            exc = self.task.exception()
+            if exc is not None and self.status != "error":
+                self.status = "error"
+                self.stage = "error"
+                self.progress_pct = 100
+                self.error = str(exc) or type(exc).__name__
         if not running and self.status in ("booting", "ready"):
             self.status = "stopped"
             self.stage = "stopped"
@@ -315,6 +338,19 @@ class PreviewManager:
             "log_tail": "\n".join(self.log_lines[-60:]),
         }
 
+    async def _terminate_proc(self) -> None:
+        if self.proc is not None and self.proc.returncode is None:
+            try:
+                self.proc.terminate()
+                await asyncio.wait_for(self.proc.wait(), timeout=5.0)
+            except (ProcessLookupError, TimeoutError):
+                try:
+                    self.proc.kill()
+                    await self.proc.wait()
+                except ProcessLookupError:
+                    pass
+        self.proc = None
+
     async def _stop_unlocked(self) -> dict[str, Any]:
         if self.task is not None and not self.task.done():
             self.task.cancel()
@@ -322,15 +358,11 @@ class PreviewManager:
                 await self.task
             except asyncio.CancelledError:
                 pass
+            except Exception as exc:  # noqa: BLE001
+                self.log_lines = (self.log_lines + [f"[preview] Task exited during stop: {exc}"])[-120:]
         self.task = None
 
-        if self.proc is not None and self.proc.returncode is None:
-            try:
-                self.proc.terminate()
-                await asyncio.wait_for(self.proc.wait(), timeout=5.0)
-            except (ProcessLookupError, TimeoutError):
-                self.proc.kill()
-        self.proc = None
+        await self._terminate_proc()
 
         if self.tmp_dir is not None:
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
@@ -521,20 +553,19 @@ class PreviewManager:
                 line = strip_ansi(raw.decode("utf-8", errors="replace")).rstrip("\r\n")
                 self.log_lines = (self.log_lines + [line])[-120:]
         except asyncio.CancelledError:
+            await self._terminate_proc()
             raise
-        except (OSError, RuntimeError, TimeoutError, ValueError, urllib.error.URLError) as exc:
-            if self.proc is not None and self.proc.returncode is None:
-                try:
-                    self.proc.terminate()
-                    await asyncio.wait_for(self.proc.wait(), timeout=5.0)
-                except (ProcessLookupError, TimeoutError):
-                    self.proc.kill()
-            self.proc = None
+        except Exception as exc:  # noqa: BLE001
+            await self._terminate_proc()
+            if isinstance(exc, (EOFError, gzip.BadGzipFile, zlib.error)):
+                err_msg = f"Image decompression failed: {exc or type(exc).__name__}"
+            else:
+                err_msg = str(exc) or type(exc).__name__
             self.status = "error"
             self.stage = "error"
             self.progress_pct = 100
-            self.error = str(exc)
-            self.log_lines.append(f"[preview] Error: {exc}")
+            self.error = err_msg
+            self.log_lines.append(f"[preview] Error: {err_msg}")
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
             if self.tmp_dir == work_dir:
@@ -829,13 +860,21 @@ async def run_qemu_verification(req: QemuExecRequest) -> StreamingResponse:
 
             # Check 6: Loopback Adoption Test
             if req.run_adoption_check:
+                token_inject = ""
+                token_reset = ""
+                if req.adoption_test_token:
+                    quoted_tok = shlex.quote(req.adoption_test_token)
+                    token_inject = f"uci set forge.main.enrollment_token={quoted_tok} 2>/dev/null; "
+                    token_reset = "; uci set forge.main.enrollment_token='qemu-disposable-token' 2>/dev/null; uci commit forge 2>/dev/null"
                 adopt_cmd = (
                     "ip route get 10.0.2.2 >/dev/null 2>&1 || "
                     "udhcpc -n -q -t 3 -i eth1 >/dev/null 2>&1 || "
                     "udhcpc -n -q -t 3 -i br-lan >/dev/null 2>&1 || true; "
                     "uci set forge.main.controller_url='http://10.0.2.2:8000' 2>/dev/null; "
+                    f"{token_inject}"
                     "uci commit forge 2>/dev/null; "
                     "/usr/bin/forge-agent --once --test-mode && printf '%s%s\\n' '__FORGE' '_ADOPT_OK__'"
+                    f"{token_reset}"
                 )
                 adopt_out = await _run_serial_command(proc, adopt_cmd, "__END_ADOPT__", timeout=25.0)
                 write_log(adopt_out)
@@ -885,6 +924,23 @@ async def run_qemu_verification(req: QemuExecRequest) -> StreamingResponse:
                     "checks": checks,
                 }
             )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, (EOFError, gzip.BadGzipFile, zlib.error)):
+                err_detail = f"Image decompression failed: {exc or type(exc).__name__}"
+            else:
+                err_detail = str(exc) or type(exc).__name__
+            write_log(f"[qemu-runner] Error: {err_detail}")
+            yield ndjson(
+                {
+                    "type": "completed",
+                    "status": "failed",
+                    "boot_duration_sec": round(time.monotonic() - start_time, 2),
+                    "checks": {**checks, "error": err_detail},
+                }
+            )
+            return
         finally:
             _active_run_procs.pop(req.run_id, None)
             _stopped_runs.discard(req.run_id)
@@ -893,7 +949,11 @@ async def run_qemu_verification(req: QemuExecRequest) -> StreamingResponse:
                     proc.terminate()
                     await asyncio.wait_for(proc.wait(), timeout=5.0)
                 except (ProcessLookupError, TimeoutError):
-                    proc.kill()
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except ProcessLookupError:
+                        pass
             close_log()
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

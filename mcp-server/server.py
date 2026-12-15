@@ -12,7 +12,10 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 
 FORGE_API_URL = os.environ.get("FORGE_API_URL", "http://127.0.0.1:8000").rstrip("/")
-MCP_HOST = os.environ.get("MCP_HOST", "0.0.0.0")
+FORGE_OPERATOR_API_KEY = (
+    os.environ.get("FORGE_OPERATOR_API_KEY") or os.environ.get("FORGE_API_KEY") or ""
+).strip()
+MCP_HOST = os.environ.get("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.environ.get("MCP_PORT", "8002"))
 
 _DANGEROUS_FLASH_RE = re.compile(
@@ -39,8 +42,13 @@ async def _api_request(
     timeout: float = 60.0,
 ) -> Any:
     url = f"{FORGE_API_URL}{path}"
+    headers: dict[str, str] = {}
+    if FORGE_OPERATOR_API_KEY:
+        headers["X-Forge-API-Key"] = FORGE_OPERATOR_API_KEY
     async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.request(method, url, params=params, json=json_body)
+        resp = await client.request(
+            method, url, params=params, json=json_body, headers=headers or None
+        )
         if resp.status_code >= 400:
             raise RuntimeError(f"Forge API {method} {path} failed ({resp.status_code}): {resp.text[:400]}")
         if resp.status_code == 204:
@@ -95,6 +103,9 @@ async def toh_get_device_details(device_id_or_profile: str) -> dict[str, Any]:
         "found": True,
         "device": best,
         "asu_target": target,
+        "asu_profile": best.get("asu_profile", ""),
+        "profile_status": best.get("profile_status", "unverified"),
+        "candidate_profiles": best.get("candidate_profiles", []),
         "alternatives": matches[1:],
     }
 
@@ -107,10 +118,28 @@ async def list_openwrt_versions_and_profiles(
     """List available OpenWrt release branches (25.12 apk, 24.10 opkg, SNAPSHOT) and optional target profiles."""
     releases = await _api_request("GET", "/api/v1/asu/releases")
     result: dict[str, Any] = {"releases": releases}
-    if version and target:
-        parts = [p for p in target.strip().strip("/").split("/", 1) if p]
-        target_name = parts[0]
-        subtarget_name = parts[1] if len(parts) > 1 else "generic"
+    if version and target is not None:
+        raw_target = target.strip()
+        if not raw_target or raw_target.startswith("/") or raw_target.endswith("/"):
+            raise ValueError(f"Invalid target {target!r}; expected 'target/subtarget'.")
+        parts = raw_target.split("/")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            suggestions: list[str] = []
+            if len(parts) == 1 and parts[0].strip():
+                prefix = f"{parts[0].strip().lower()}/"
+                try:
+                    overview = await _api_request("GET", "/api/v1/asu/overview")
+                    for branch in (overview.get("branches") or {}).values():
+                        for cand in branch.get("targets") or []:
+                            if isinstance(cand, str) and cand.lower().startswith(prefix):
+                                suggestions.append(cand)
+                    suggestions = sorted(set(suggestions))[:8]
+                except RuntimeError:
+                    pass
+            hint = f" Available subtargets: {', '.join(suggestions)}." if suggestions else ""
+            raise ValueError(f"Invalid target {target!r}; expected 'target/subtarget'.{hint}")
+        target_name = parts[0].strip()
+        subtarget_name = parts[1].strip()
         result["target_profiles"] = await _api_request(
             "GET",
             f"/api/v1/asu/profiles/{_q(version)}/{_q(target_name)}/{_q(subtarget_name)}",
@@ -135,24 +164,32 @@ async def resolve_package_plan(
     target: str,
     profile: str,
     role: str | None = "router",
+    use_batman_adv: bool = False,
+    profile_default_packages: list[str] | None = None,
+    defaults_completeness: str | None = None,
     add_packages: list[str] | None = None,
     remove_packages: list[str] | None = None,
     device_flash_mb: float | None = None,
 ) -> dict[str, Any]:
     """Run the OpenWrt Forge Conflict Resolution Engine and return the 3-bucket diff plan and flash estimate."""
+    body: dict[str, Any] = {
+        "openwrt_version": version,
+        "target": target,
+        "profile": profile,
+        "role": role,
+        "use_batman_adv": use_batman_adv,
+        "profile_default_packages": profile_default_packages or [],
+        "add_packages": add_packages or [],
+        "remove_packages": remove_packages or [],
+        "device_flash_mb": device_flash_mb,
+        "diff_packages": True,
+    }
+    if defaults_completeness is not None:
+        body["defaults_completeness"] = defaults_completeness
     return await _api_request(
         "POST",
         "/api/v1/builder/resolve",
-        json_body={
-            "openwrt_version": version,
-            "target": target,
-            "profile": profile,
-            "role": role,
-            "add_packages": add_packages or [],
-            "remove_packages": remove_packages or [],
-            "device_flash_mb": device_flash_mb,
-            "diff_packages": True,
-        },
+        json_body=body,
     )
 
 

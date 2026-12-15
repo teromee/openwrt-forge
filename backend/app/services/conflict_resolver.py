@@ -160,6 +160,12 @@ class ConflictResolver:
     ) -> PackageResolveResponse:
         package_manager = detect_package_manager(req.openwrt_version)
         defaults = _dedupe_preserve_order([p.strip() for p in req.profile_default_packages if p.strip()])
+        if not defaults:
+            completeness = "unknown"
+        elif req.defaults_completeness is not None:
+            completeness = req.defaults_completeness
+        else:
+            completeness = "partial"
 
         role_adds: list[str] = []
         role_removes: list[str] = []
@@ -171,32 +177,80 @@ class ConflictResolver:
             role_removes = list(preset.remove_packages)
             disabled_services = list(preset.disabled_services)
 
+        # Expand backend feature requirements (single source of truth across UI, API, and MCP)
+        feature_adds: dict[str, str] = {}
+        if req.use_batman_adv and (
+            req.role is None or req.role.value in ("mesh_node", "mesh_router")
+        ):
+            feature_adds["kmod-batman-adv"] = "BATMAN-adv"
+            feature_adds["batctl-full"] = "BATMAN-adv"
+
         # Normalize user add_packages (supporting '-pkg' shorthand) and remove_packages
-        user_adds: list[str] = []
-        user_removes: list[str] = [p.lstrip("-").strip() for p in req.remove_packages if p.strip()]
+        user_adds_raw: list[str] = []
+        user_removes_raw: list[str] = [p.lstrip("-").strip() for p in req.remove_packages if p.strip()]
         for raw in req.add_packages:
             cleaned = raw.strip()
             if not cleaned:
                 continue
             if cleaned.startswith("-"):
-                user_removes.append(cleaned[1:].strip())
+                rem = cleaned[1:].strip()
+                if rem:
+                    user_removes_raw.append(rem)
             else:
-                user_adds.append(cleaned)
+                user_adds_raw.append(cleaned)
 
+        user_adds = _dedupe_preserve_order(user_adds_raw)
+        user_removes = _dedupe_preserve_order(user_removes_raw)
         user_add_set = set(user_adds)
         user_remove_set = set(user_removes)
 
-        # Merge role + user intent (explicit user intent overrides role preset)
+        # Detect direct contradictions (both +pkg and -pkg, or active feature vs -pkg)
+        hard_conflicts: list[HardConflict] = []
+        contradicted_pkgs: set[str] = set()
+        for pkg in user_adds:
+            if pkg in user_remove_set:
+                contradicted_pkgs.add(pkg)
+                hard_conflicts.append(
+                    HardConflict(
+                        package_a=pkg,
+                        package_b=f"-{pkg}",
+                        reason=f"Package '{pkg}' was requested in both additions and removals.",
+                        options=[f"Keep {pkg}", f"Remove {pkg}"],
+                    )
+                )
+
+        for pkg, feature_name in feature_adds.items():
+            if pkg in user_remove_set and pkg not in contradicted_pkgs:
+                contradicted_pkgs.add(pkg)
+                hard_conflicts.append(
+                    HardConflict(
+                        package_a=pkg,
+                        package_b=f"-{pkg}",
+                        reason=(
+                            f"Package '{pkg}' is required while {feature_name} is enabled, "
+                            f"but '-{pkg}' was explicitly requested for removal."
+                        ),
+                        options=[f"Disable {feature_name}", f"Retain {pkg}"],
+                    )
+                )
+
+        # Merge role + feature requirements + user intent once (never emit contradicted pkg as positive)
         effective_requested = _dedupe_preserve_order(
-            [p for p in role_adds if p not in user_remove_set] + user_adds
+            [p for p in role_adds if p not in user_remove_set and p not in contradicted_pkgs]
+            + [
+                p
+                for p in feature_adds
+                if p not in user_remove_set and p not in contradicted_pkgs
+            ]
+            + [p for p in user_adds if p not in user_remove_set and p not in contradicted_pkgs]
         )
         effective_explicit_removes = _dedupe_preserve_order(
-            [p for p in role_removes if p not in user_add_set] + user_removes
+            [p for p in role_removes if p not in user_add_set and p not in feature_adds]
+            + [p for p in user_removes if p not in user_add_set and p not in feature_adds]
         )
         explicit_remove_set = set(effective_explicit_removes)
 
-        # Step 1: Detect Hard Conflicts among explicitly requested packages
-        hard_conflicts: list[HardConflict] = []
+        # Step 1: Detect Hard Conflicts among mutually exclusive requested packages
         for idx, pkg_a in enumerate(effective_requested):
             for pkg_b in effective_requested[idx + 1 :]:
                 reason = self.find_conflict_reason(pkg_a, pkg_b, pkg_index)
@@ -232,7 +286,7 @@ class ConflictResolver:
 
             if conflict_found:
                 removing_due_to_conflict.append(conflict_found)
-            elif default_pkg in explicit_remove_set:
+            elif default_pkg in explicit_remove_set or default_pkg in user_remove_set:
                 explicitly_removed.append(default_pkg)
             else:
                 keeping.append(default_pkg)
@@ -241,23 +295,29 @@ class ConflictResolver:
         already_removed = {c.removed_package for c in removing_due_to_conflict} | set(
             explicitly_removed
         )
-        # Honor explicit user removals always, and honor role preset removals when
-        # profile_default_packages was not supplied (e.g. direct API / MCP calls).
-        fallback_removes = effective_explicit_removes if not defaults else user_removes
+
+        # Step 3: Determine newly added packages (excluding anything already kept)
+        adding = [p for p in effective_requested if p not in keeping_set]
+        positive_set = keeping_set | set(adding)
+
+        # When defaults are unknown or partial, preserve role + user removals so ASU removes them;
+        # when defaults are complete from profile metadata, emit removals from defaults + user_removes.
+        fallback_removes = (
+            effective_explicit_removes
+            if completeness in ("unknown", "partial")
+            else [p for p in user_removes if p not in positive_set]
+        )
         for rem_pkg in fallback_removes:
-            if rem_pkg and rem_pkg not in already_removed and rem_pkg not in keeping_set:
+            if rem_pkg and rem_pkg not in already_removed and rem_pkg not in positive_set:
                 explicitly_removed.append(rem_pkg)
                 already_removed.add(rem_pkg)
 
         removed_set = already_removed
 
-        # Step 3: Determine newly added packages (excluding anything already kept)
-        adding = [p for p in effective_requested if p not in keeping_set]
-
         # Step 4: Resolve transitive dependencies from pkg_index (if provided)
         auto_dependencies: list[str] = []
         if pkg_index:
-            active_set = keeping_set | set(adding)
+            active_set = set(positive_set)
             queue = list(adding)
             visited: set[str] = set(active_set)
             while queue:
@@ -276,9 +336,12 @@ class ConflictResolver:
                     auto_dependencies.append(dep)
                     queue.append(dep)
 
-        # Step 5: Assemble final ASU / ImageBuilder package argument list
+        positive_all = positive_set | set(auto_dependencies)
+
+        # Step 5: Assemble final ASU / ImageBuilder package argument list (guarantee disjoint +/-)
         removed_for_asu = _dedupe_preserve_order(
-            [c.removed_package for c in removing_due_to_conflict] + explicitly_removed
+            [c.removed_package for c in removing_due_to_conflict if c.removed_package not in positive_all]
+            + [p for p in explicitly_removed if p not in positive_all]
         )
         if req.diff_packages:
             final_asu_packages = _dedupe_preserve_order(
@@ -287,12 +350,19 @@ class ConflictResolver:
         else:
             final_asu_packages = _dedupe_preserve_order(keeping + adding)
 
-        # Step 6: Compute flash footprint estimate & warnings
+        pos_final = {p for p in final_asu_packages if not p.startswith("-")}
+        neg_final = {p[1:] for p in final_asu_packages if p.startswith("-")}
+        assert pos_final.isdisjoint(neg_final), "Positive and negative ASU packages must not intersect"
+
+        # Step 6: Compute flash footprint estimate & warnings (credit only known defaults removed)
+        known_defaults_set = set(defaults)
         estimated_added_kb = sum(
             self._estimate_pkg_kb(pkg, pkg_index) for pkg in (adding + auto_dependencies)
         )
         estimated_removed_kb = sum(
-            self._estimate_pkg_kb(pkg, pkg_index) for pkg in removed_for_asu
+            self._estimate_pkg_kb(pkg, pkg_index)
+            for pkg in removed_for_asu
+            if pkg in known_defaults_set
         )
         net_delta_kb = estimated_added_kb - estimated_removed_kb
 
@@ -323,10 +393,21 @@ class ConflictResolver:
             warnings=flash_warnings,
         )
 
+        has_index = bool(pkg_index)
+        resolution_source = "versioned_index" if has_index else "builtin_rules_estimate"
+        resolution_note = (
+            f"Resolved with cached OpenWrt {req.openwrt_version} package index ({len(pkg_index or {})} packages)."
+            if has_index
+            else f"No cached OpenWrt {req.openwrt_version} package index; dependencies and sizes are estimates from built-in rules."
+        )
+
         return PackageResolveResponse(
             openwrt_version=req.openwrt_version,
             package_manager=package_manager,
             role=req.role,
+            defaults_completeness=completeness,
+            resolution_source=resolution_source,
+            resolution_note=resolution_note,
             keeping=keeping,
             adding=adding,
             auto_dependencies=auto_dependencies,

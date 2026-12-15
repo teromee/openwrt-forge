@@ -22,6 +22,8 @@ import {
   getAsuReleases,
   getEffectiveAddPackages,
   getTohStatus,
+  isBatmanAdvEnabled,
+  resolveAsuProfile,
   resolvePackages,
   searchToh,
   syncToh,
@@ -32,6 +34,7 @@ import {
   type DeviceRole,
   type FirmwareBuild,
   type PackageResolveResponse,
+  type ProfileLookupResponse,
   type ReleaseBranch,
   type RolePreset,
   type Site,
@@ -39,6 +42,11 @@ import {
   type TohStatusResponse,
   type UciGenerateResponse,
 } from "../types/forge";
+import {
+  applyRoleSelection,
+  computeSettingsFingerprint,
+  getEffectiveDisabledServices,
+} from "../utils/draftState";
 import { BuildOptionsModal } from "./BuildOptionsModal";
 import { BuildProgressCard } from "./BuildProgressCard";
 import { ConflictDiffPanel } from "./ConflictDiffPanel";
@@ -109,7 +117,16 @@ function validateStep(stepNum: number, draft: BuilderDraftState): string | null 
     return null;
   }
   if (stepNum === 2) {
-    if (!draft.target.trim()) return "Hardware target/subtarget is required (e.g. mediatek/filogic).";
+    const targetParts = draft.target.trim().split("/").filter(Boolean);
+    if (targetParts.length !== 2) {
+      return "Hardware target/subtarget must be in 'target/subtarget' format (e.g. mediatek/filogic).";
+    }
+    if (draft.profileStatus === "ambiguous" && !draft.profile.trim()) {
+      return "Multiple installation layouts match this hardware — choose a specific variant below.";
+    }
+    if (draft.profileStatus === "unsupported_in_release") {
+      return `Profile '${draft.profile || draft.deviceLabel}' is not supported in OpenWrt ${draft.openwrtVersion}. Select a supported variant or switch release.`;
+    }
     if (!draft.profile.trim()) return "Device ASU profile ID is required (e.g. cudy_wr3000s-v1).";
     if (!draft.openwrtVersion.trim()) return "Select an OpenWrt release version.";
     return null;
@@ -192,6 +209,13 @@ export function SimpleWizard({
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [releaseBranches, setReleaseBranches] = useState<ReleaseBranch[]>([]);
   const [refreshingReleases, setRefreshingReleases] = useState(false);
+  const [selectedHwMeta, setSelectedHwMeta] = useState<{
+    brand: string;
+    model: string;
+    version: string;
+  } | null>(null);
+  const [profileLookup, setProfileLookup] = useState<ProfileLookupResponse | null>(null);
+  const [validatingProfile, setValidatingProfile] = useState(false);
 
   // Step 5 review & live build
   const [resolution, setResolution] = useState<PackageResolveResponse | null>(null);
@@ -244,10 +268,91 @@ export function SimpleWizard({
     };
   }, [step, tohQuery]);
 
+  // Validate selected hardware profile against the chosen OpenWrt release
+  useEffect(() => {
+    if (step !== 2) return;
+    const targetParts = draft.target.trim().split("/").filter(Boolean);
+    if (targetParts.length !== 2 || !draft.openwrtVersion.trim()) return;
+    if (!draft.profile.trim() && !selectedHwMeta) return;
+
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setValidatingProfile(true);
+      resolveAsuProfile({
+        version: draft.openwrtVersion,
+        target: draft.target.trim(),
+        profile: draft.profile.trim(),
+        brand: selectedHwMeta?.brand,
+        model: selectedHwMeta?.model,
+        revision: selectedHwMeta?.version,
+      })
+        .then((res) => {
+          if (!active) return;
+          setProfileLookup(res);
+          setDraft((prev) => {
+            if (res.status === "verified") {
+              const nextProfile = res.profile || prev.profile;
+              const nextDefaults = res.default_packages;
+              const nextComp = nextDefaults.length > 0 ? "complete" : prev.defaultsCompleteness;
+              if (
+                prev.profile === nextProfile &&
+                prev.profileStatus === "verified" &&
+                prev.defaultsCompleteness === nextComp &&
+                prev.profileDefaultPackages.length === nextDefaults.length
+              ) {
+                return prev;
+              }
+              return {
+                ...prev,
+                profile: nextProfile,
+                profileStatus: "verified",
+                candidateProfiles: [],
+                profileDefaultPackages: nextDefaults,
+                defaultsCompleteness: nextComp,
+              };
+            }
+            if (res.status === "ambiguous") {
+              return {
+                ...prev,
+                profileStatus: "ambiguous",
+                candidateProfiles: res.candidates,
+                profileDefaultPackages: [],
+                defaultsCompleteness: "unknown",
+              };
+            }
+            if (res.status === "unsupported_in_release") {
+              return {
+                ...prev,
+                profileStatus: "unsupported_in_release",
+                candidateProfiles: res.candidates,
+                profileDefaultPackages: [],
+                defaultsCompleteness: "unknown",
+              };
+            }
+            // offline_unverified: preserve local ambiguous choices if present
+            return {
+              ...prev,
+              profileStatus: prev.profileStatus === "ambiguous" ? "ambiguous" : "offline_unverified",
+            };
+          });
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (active) setValidatingProfile(false);
+        });
+    }, 200);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [step, draft.openwrtVersion, draft.target, draft.profile, selectedHwMeta, setDraft]);
+
   useEffect(() => {
     if (step !== 5) return;
     let active = true;
     setResolving(true);
+    setBuildError(null);
 
     const effectiveAdds = getEffectiveAddPackages(draft);
 
@@ -258,6 +363,8 @@ export function SimpleWizard({
         profile: draft.profile,
         role: draft.role,
         profile_default_packages: draft.profileDefaultPackages,
+        defaults_completeness: draft.defaultsCompleteness,
+        use_batman_adv: isBatmanAdvEnabled(draft),
         add_packages: effectiveAdds,
         remove_packages: draft.removePackages,
         device_flash_mb: draft.deviceFlashMb,
@@ -271,7 +378,11 @@ export function SimpleWizard({
         setUciPreview(uci);
       })
       .catch((err) => {
-        if (active) setBuildError(err instanceof Error ? err.message : "Resolution failed");
+        if (active) {
+          setResolution(null);
+          setUciPreview(null);
+          setBuildError(err instanceof Error ? err.message : "Resolution failed");
+        }
       })
       .finally(() => {
         if (active) setResolving(false);
@@ -308,15 +419,17 @@ export function SimpleWizard({
   }
 
   function selectTohDevice(dev: TohDevice) {
-    const slug = `${dev.brand}_${dev.model}${dev.version ? `-${dev.version}` : ""}`
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/-+/g, "-");
     const label = `${dev.brand} ${dev.model} ${dev.version}`.trim();
+    setSelectedHwMeta({ brand: dev.brand, model: dev.model, version: dev.version });
+    setProfileLookup(null);
     setDraft((prev) => ({
       ...prev,
       target: dev.subtarget ? `${dev.target}/${dev.subtarget}` : dev.target,
-      profile: slug,
+      profile: dev.asu_profile || "",
+      profileStatus: dev.profile_status ?? "unverified",
+      candidateProfiles: dev.candidate_profiles ?? [],
+      profileDefaultPackages: [],
+      defaultsCompleteness: "unknown",
       deviceLabel: label,
       deviceFlashMb: dev.flash_mb,
       hardwareWarnings: dev.warnings,
@@ -440,13 +553,7 @@ export function SimpleWizard({
                   key={r.id}
                   type="button"
                   onClick={() =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      role: r.id,
-                      hostname: `forge-${r.id.replace("_", "-")}-01`,
-                      lanProto: r.routing_enabled ? "static" : "dhcp",
-                      disabledServices: r.disabled_services,
-                    }))
+                    setDraft((prev) => applyRoleSelection(prev, r.id, roles))
                   }
                   className={`flex flex-col justify-between rounded-xl border p-4 text-left transition ${
                     selected
@@ -571,6 +678,21 @@ export function SimpleWizard({
                       <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
                         {dev.target}/{dev.subtarget}
                       </span>
+                      {dev.profile_status === "verified" && dev.asu_profile && (
+                        <span className="ml-1.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                          {dev.asu_profile}
+                        </span>
+                      )}
+                      {dev.profile_status === "ambiguous" && (
+                        <span className="ml-1.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                          Choose layout
+                        </span>
+                      )}
+                      {dev.profile_status === "unverified" && (
+                        <span className="ml-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                          Unverified
+                        </span>
+                      )}
                     </div>
                     <div className="font-mono text-[11px] text-slate-400">
                       {dev.flash_mb ?? "?"}MB Flash / {dev.ram_mb ?? "?"}MB RAM
@@ -592,10 +714,16 @@ export function SimpleWizard({
                     key={hw.profile}
                     type="button"
                     onClick={() => {
+                      setSelectedHwMeta(null);
+                      setProfileLookup(null);
                       setDraft((prev) => ({
                         ...prev,
                         target: hw.target,
                         profile: hw.profile,
+                        profileStatus: "verified",
+                        candidateProfiles: [],
+                        profileDefaultPackages: [],
+                        defaultsCompleteness: "unknown",
                         deviceLabel: hw.label,
                         deviceFlashMb: hw.flashMb,
                         hardwareWarnings: hw.warnings,
@@ -707,7 +835,16 @@ export function SimpleWizard({
               <label className="mb-1 block text-xs text-slate-400">Target / Subtarget</label>
               <input
                 value={draft.target}
-                onChange={(e) => setDraft((prev) => ({ ...prev, target: e.target.value }))}
+                onChange={(e) => {
+                  setSelectedHwMeta(null);
+                  setDraft((prev) => ({
+                    ...prev,
+                    target: e.target.value,
+                    profileStatus: "unverified",
+                    profileDefaultPackages: [],
+                    defaultsCompleteness: "unknown",
+                  }));
+                }}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
               />
             </div>
@@ -715,7 +852,21 @@ export function SimpleWizard({
               <label className="mb-1 block text-xs text-slate-400">ASU Profile ID</label>
               <input
                 value={draft.profile}
-                onChange={(e) => setDraft((prev) => ({ ...prev, profile: e.target.value }))}
+                onChange={(e) => {
+                  setSelectedHwMeta(null);
+                  setDraft((prev) => ({
+                    ...prev,
+                    profile: e.target.value,
+                    profileStatus: "unverified",
+                    profileDefaultPackages: [],
+                    defaultsCompleteness: "unknown",
+                  }));
+                }}
+                placeholder={
+                  draft.profileStatus === "ambiguous"
+                    ? "Select variant below..."
+                    : "e.g. cudy_wr3000s-v1"
+                }
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
               />
             </div>
@@ -733,6 +884,81 @@ export function SimpleWizard({
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
               />
             </div>
+          </div>
+
+          {/* Ambiguous Layout / Variant Disambiguation */}
+          {draft.candidateProfiles.length > 0 &&
+            (draft.profileStatus === "ambiguous" ||
+              draft.profileStatus === "unsupported_in_release") && (
+              <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-950/25 p-3">
+                <div className="text-xs font-semibold text-amber-200">
+                  {draft.profileStatus === "ambiguous"
+                    ? "Hardware Variant / Boot Layout Choice Required"
+                    : "Candidate Profiles Found for This Hardware"}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {draft.candidateProfiles.map((cand) => (
+                    <button
+                      key={cand.id}
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          profile: cand.id,
+                          profileStatus: "unverified",
+                          profileDefaultPackages: [],
+                          defaultsCompleteness: "unknown",
+                        }))
+                      }
+                      className={`rounded-lg border px-3 py-1.5 text-left text-xs transition ${
+                        draft.profile === cand.id
+                          ? "border-indigo-500 bg-indigo-500/20 text-indigo-100"
+                          : "border-amber-500/30 bg-slate-950 text-amber-100 hover:border-amber-400"
+                      }`}
+                    >
+                      <div className="font-mono font-semibold">{cand.id}</div>
+                      {cand.label !== cand.id && (
+                        <div className="text-[11px] text-slate-300">{cand.label}</div>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+          {/* Profile Validation Status Indicator */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs">
+            <span className="text-slate-300">
+              {validatingProfile
+                ? `Checking ${draft.target} profile against OpenWrt ${draft.openwrtVersion}...`
+                : profileLookup?.detail ||
+                  (draft.profileStatus === "verified"
+                    ? `Canonical profile '${draft.profile}' mapped for ${draft.target}.`
+                    : draft.profileStatus === "ambiguous"
+                      ? "Choose the exact installation layout above before building."
+                      : "Selection has not been verified against online release metadata yet.")}
+            </span>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                draft.profileStatus === "verified"
+                  ? "bg-emerald-500/20 text-emerald-300"
+                  : draft.profileStatus === "unsupported_in_release"
+                    ? "bg-rose-500/20 text-rose-300"
+                    : draft.profileStatus === "ambiguous"
+                      ? "bg-amber-500/20 text-amber-300"
+                      : "bg-slate-800 text-slate-300"
+              }`}
+            >
+              {draft.profileStatus === "verified"
+                ? `Verified (${draft.openwrtVersion})`
+                : draft.profileStatus === "unsupported_in_release"
+                  ? `Unsupported in ${draft.openwrtVersion}`
+                  : draft.profileStatus === "ambiguous"
+                    ? "Layout choice needed"
+                    : draft.profileStatus === "offline_unverified"
+                      ? "Unverified (offline)"
+                      : "Unverified"}
+            </span>
           </div>
 
           {draft.hardwareWarnings.map((w) => (
@@ -1037,7 +1263,7 @@ export function SimpleWizard({
                       countryCode: chosen?.country_code ?? prev.countryCode,
                       timezone: chosen?.timezone ?? prev.timezone,
                       autoAdopt: chosen?.auto_adopt ?? prev.autoAdopt,
-                      enrollmentToken: chosen?.enrollment_token ?? "",
+                      enrollmentToken: chosen ? "" : prev.enrollmentToken,
                     }));
                   }}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 disabled:cursor-not-allowed"
@@ -1084,10 +1310,13 @@ export function SimpleWizard({
                   disabled={!draft.adoptionEnabled}
                   value={draft.enrollmentToken}
                   onChange={(val) => setDraft((prev) => ({ ...prev, enrollmentToken: val }))}
-                  placeholder="Auto-filled when Target Site is selected"
+                  placeholder="Paste one-time enrollment token from site creation or rotation"
                   className="font-mono text-sm"
                   ariaLabel="Reveal site enrollment token"
                 />
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Site tokens are hashed on the controller and only shown once when creating or rotating a site token under Sites &amp; Adoption.
+                </p>
               </div>
             </div>
 
@@ -1127,6 +1356,69 @@ export function SimpleWizard({
               Customize in Advanced Mode
             </button>
           </div>
+
+          {(() => {
+            const effectiveDisabled = getEffectiveDisabledServices(
+              draft.role,
+              roles,
+              draft.disabledServicesOverride
+            );
+            const hasCustomOverride = Boolean(
+              draft.useCustomUciOverride && draft.customUciDefaults?.trim()
+            );
+            const isStaleOverride = Boolean(
+              hasCustomOverride &&
+                draft.customUciSnapshotKey !== null &&
+                draft.customUciSnapshotKey !== computeSettingsFingerprint(draft)
+            );
+            return (
+              <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-slate-300">
+                    <span className="text-slate-400">First-boot script source:</span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                        hasCustomOverride
+                          ? "bg-amber-500/20 text-amber-200"
+                          : "bg-emerald-500/20 text-emerald-300"
+                      }`}
+                    >
+                      {hasCustomOverride
+                        ? "Custom UCI Override"
+                        : "Auto-generated from current settings"}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Disabled services:{" "}
+                    <span className="font-mono text-slate-200">
+                      {effectiveDisabled.length ? effectiveDisabled.join(", ") : "none"}
+                    </span>
+                  </div>
+                </div>
+                {isStaleOverride && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-amber-200">
+                    <span>
+                      Warning: Role, network, Wi-Fi, or credentials changed after your custom UCI override was created. Your custom script will override these edits unless reverted.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          useCustomUciOverride: false,
+                          customUciDefaults: null,
+                          customUciSnapshotKey: null,
+                        }))
+                      }
+                      className="rounded border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                    >
+                      Revert to Auto-Generated
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           <ConflictDiffPanel resolution={resolution} loading={resolving} />
 

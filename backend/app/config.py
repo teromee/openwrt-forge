@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -25,7 +26,13 @@ class Settings(BaseSettings):
     qemu_boot_timeout_sec: int = 180
     agent_dir: Path | None = None
     max_asu_defaults_bytes: int = 20480
+    operator_api_key: str = ""
+    require_operator_auth: bool = False
     log_level: str = "INFO"
+
+    @property
+    def effective_operator_api_key(self) -> str:
+        return (self.operator_api_key or os.environ.get("FORGE_API_KEY", "")).strip()
 
     @property
     def resolved_agent_dir(self) -> Path:

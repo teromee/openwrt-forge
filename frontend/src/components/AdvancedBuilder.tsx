@@ -17,6 +17,8 @@ import {
   generateUci,
   getAsuReleases,
   getEffectiveAddPackages,
+  isBatmanAdvEnabled,
+  resolveAsuProfile,
   resolvePackages,
 } from "../api/client";
 import {
@@ -26,10 +28,16 @@ import {
   type DeviceRole,
   type FirmwareBuild,
   type PackageResolveResponse,
+  type ProfileLookupResponse,
   type ReleaseBranch,
   type RolePreset,
   type Site,
 } from "../types/forge";
+import {
+  applyRoleSelection,
+  computeSettingsFingerprint,
+  getEffectiveDisabledServices,
+} from "../utils/draftState";
 import { BuildOptionsModal } from "./BuildOptionsModal";
 import { BuildProgressCard } from "./BuildProgressCard";
 import { ConflictDiffPanel } from "./ConflictDiffPanel";
@@ -95,15 +103,76 @@ export function AdvancedBuilder({
   const [building, setBuilding] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [uciLoading, setUciLoading] = useState(false);
+  const [generatedUciPreview, setGeneratedUciPreview] = useState<string | null>(null);
+  const [generatedUciBytes, setGeneratedUciBytes] = useState<number | null>(null);
+  const [generatedUciFits, setGeneratedUciFits] = useState<boolean | null>(null);
   const [activeBuild, setActiveBuild] = useState<FirmwareBuild | null>(null);
   const [showBuildModal, setShowBuildModal] = useState(false);
   const [releaseBranches, setReleaseBranches] = useState<ReleaseBranch[]>([]);
+  const [profileLookup, setProfileLookup] = useState<ProfileLookupResponse | null>(null);
 
   useEffect(() => {
     getAsuReleases(false)
       .then((res) => setReleaseBranches(res.branches))
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    const targetParts = draft.target.trim().split("/").filter(Boolean);
+    if (targetParts.length !== 2 || !draft.profile.trim() || !draft.openwrtVersion.trim()) {
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      resolveAsuProfile({
+        version: draft.openwrtVersion,
+        target: draft.target.trim(),
+        profile: draft.profile.trim(),
+      })
+        .then((res) => {
+          if (!active) return;
+          setProfileLookup(res);
+          setDraft((prev) => {
+            if (res.status === "verified") {
+              const nextDefaults = res.default_packages;
+              const nextComp = nextDefaults.length > 0 ? "complete" : prev.defaultsCompleteness;
+              if (
+                prev.profileStatus === "verified" &&
+                prev.defaultsCompleteness === nextComp &&
+                prev.profileDefaultPackages.length === nextDefaults.length
+              ) {
+                return prev;
+              }
+              return {
+                ...prev,
+                profileStatus: "verified",
+                candidateProfiles: [],
+                profileDefaultPackages: nextDefaults,
+                defaultsCompleteness: nextComp,
+              };
+            }
+            if (res.status === "unsupported_in_release") {
+              return {
+                ...prev,
+                profileStatus: "unsupported_in_release",
+                candidateProfiles: res.candidates,
+                profileDefaultPackages: [],
+                defaultsCompleteness: "unknown",
+              };
+            }
+            if (res.status === "offline_unverified") {
+              return { ...prev, profileStatus: "offline_unverified" };
+            }
+            return prev;
+          });
+        })
+        .catch(() => {});
+    }, 250);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [draft.openwrtVersion, draft.target, draft.profile, setDraft]);
 
   useEffect(() => {
     let active = true;
@@ -114,6 +183,8 @@ export function AdvancedBuilder({
       profile: draft.profile,
       role: draft.role,
       profile_default_packages: draft.profileDefaultPackages,
+      defaults_completeness: draft.defaultsCompleteness,
+      use_batman_adv: isBatmanAdvEnabled(draft),
       add_packages: getEffectiveAddPackages(draft),
       remove_packages: draft.removePackages,
       device_flash_mb: draft.deviceFlashMb,
@@ -122,7 +193,12 @@ export function AdvancedBuilder({
       .then((res) => {
         if (active) setResolution(res);
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (active) {
+          setResolution(null);
+          setError(err instanceof Error ? err.message : "Package resolution failed");
+        }
+      })
       .finally(() => {
         if (active) setResolving(false);
       });
@@ -136,6 +212,7 @@ export function AdvancedBuilder({
     draft.profile,
     draft.role,
     draft.profileDefaultPackages,
+    draft.defaultsCompleteness,
     draft.addPackages,
     draft.removePackages,
     draft.deviceFlashMb,
@@ -173,16 +250,52 @@ export function AdvancedBuilder({
     }));
   }
 
-  function toggleDisabledService(svc: string) {
+  function removeFromRemoves(pkg: string) {
     setDraft((prev) => ({
       ...prev,
-      disabledServices: prev.disabledServices.includes(svc)
-        ? prev.disabledServices.filter((s) => s !== svc)
-        : [...prev.disabledServices, svc],
+      removePackages: prev.removePackages.filter((p) => p !== pkg),
     }));
   }
 
+  function toggleDisabledService(svc: string) {
+    setDraft((prev) => {
+      const current = getEffectiveDisabledServices(prev.role, roles, prev.disabledServicesOverride);
+      const next = current.includes(svc)
+        ? current.filter((s) => s !== svc)
+        : [...current, svc];
+      return {
+        ...prev,
+        disabledServicesOverride: next,
+      };
+    });
+  }
+
   function handleResolveHardConflict(keepPkg: string, removePkg: string) {
+    if (keepPkg === "Disable BATMAN-adv") {
+      setDraft((prev) => ({ ...prev, useBatmanAdv: false }));
+      return;
+    }
+    if (keepPkg.startsWith("Retain ")) {
+      const pkg = keepPkg.slice(7).trim();
+      setDraft((prev) => ({
+        ...prev,
+        removePackages: prev.removePackages.filter((p) => p !== pkg),
+      }));
+      return;
+    }
+    if (keepPkg.startsWith("Keep ")) {
+      const pkg = keepPkg.slice(5).trim();
+      setDraft((prev) => ({
+        ...prev,
+        removePackages: prev.removePackages.filter((p) => p !== pkg),
+      }));
+      return;
+    }
+    if (keepPkg.startsWith("Remove ")) {
+      const pkg = keepPkg.slice(7).trim();
+      addPackage(`-${pkg}`);
+      return;
+    }
     setDraft((prev) => ({
       ...prev,
       addPackages: prev.addPackages.filter((p) => p !== removePkg),
@@ -198,7 +311,9 @@ export function AdvancedBuilder({
     setError(null);
     try {
       const res = await generateUci(draft);
-      setDraft((prev) => ({ ...prev, customUciDefaults: res.script }));
+      setGeneratedUciPreview(res.script);
+      setGeneratedUciBytes(res.size_bytes);
+      setGeneratedUciFits(res.fits_asu_limit);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to generate UCI defaults script");
     } finally {
@@ -206,8 +321,34 @@ export function AdvancedBuilder({
     }
   }
 
+  function handleEditAsCustomOverride() {
+    const seed = generatedUciPreview ?? draft.customUciDefaults ?? "";
+    const fp = computeSettingsFingerprint(draft);
+    setDraft((prev) => ({
+      ...prev,
+      useCustomUciOverride: true,
+      customUciDefaults: seed,
+      customUciSnapshotKey: fp,
+    }));
+  }
+
+  function handleRevertToAutoGenerated() {
+    setDraft((prev) => ({
+      ...prev,
+      useCustomUciOverride: false,
+      customUciDefaults: null,
+      customUciSnapshotKey: null,
+    }));
+  }
+
   async function handleConfirmBuild(selectedImageTypes: string[]) {
     setShowBuildModal(false);
+    if (draft.engine === "local_imagebuilder") {
+      setError(
+        "Local Docker ImageBuilder is not yet implemented (Phase 5); remote ASU fallback is disabled. Switch Build Engine to OpenWrt ASU API v1."
+      );
+      return;
+    }
     setBuilding(true);
     setError(null);
     try {
@@ -349,16 +490,29 @@ export function AdvancedBuilder({
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
                 >
                   <option value="asu">OpenWrt ASU API v1 (Fast Remote)</option>
-                  <option value="local_imagebuilder">
-                    Local Docker ImageBuilder (Phase 5)
+                  <option value="local_imagebuilder" disabled>
+                    Local Docker ImageBuilder (Coming in Phase 5 — unavailable)
                   </option>
                 </select>
+                {draft.engine === "local_imagebuilder" && (
+                  <p className="mt-1 text-[11px] text-amber-300">
+                    Local ImageBuilder is unavailable; switch to OpenWrt ASU API v1 before building.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="mb-1 block text-xs text-slate-400">Target / Subtarget</label>
                 <input
                   value={draft.target}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, target: e.target.value }))}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      target: e.target.value,
+                      profileStatus: "unverified",
+                      profileDefaultPackages: [],
+                      defaultsCompleteness: "unknown",
+                    }))
+                  }
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
                 />
               </div>
@@ -366,7 +520,15 @@ export function AdvancedBuilder({
                 <label className="mb-1 block text-xs text-slate-400">Device Profile</label>
                 <input
                   value={draft.profile}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, profile: e.target.value }))}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      profile: e.target.value,
+                      profileStatus: "unverified",
+                      profileDefaultPackages: [],
+                      defaultsCompleteness: "unknown",
+                    }))
+                  }
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
                 />
               </div>
@@ -374,12 +536,10 @@ export function AdvancedBuilder({
                 <label className="mb-1 block text-xs text-slate-400">Role Baseline Preset</label>
                 <select
                   value={draft.role ?? ""}
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      role: (e.target.value || null) as DeviceRole | null,
-                    }))
-                  }
+                  onChange={(e) => {
+                    const nextRole = (e.target.value || null) as DeviceRole | null;
+                    setDraft((prev) => applyRoleSelection(prev, nextRole, roles));
+                  }}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
                 >
                   <option value="">None (Pure Custom)</option>
@@ -405,6 +565,22 @@ export function AdvancedBuilder({
                 />
               </div>
             </div>
+            {profileLookup && (
+              <div className="mt-3 flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs">
+                <span className="text-slate-300">{profileLookup.detail}</span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                    profileLookup.status === "verified"
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : profileLookup.status === "unsupported_in_release"
+                        ? "bg-rose-500/20 text-rose-300"
+                        : "bg-slate-800 text-slate-300"
+                  }`}
+                >
+                  {profileLookup.status}
+                </span>
+              </div>
+            )}
           </div>
         )}
 
@@ -700,28 +876,67 @@ export function AdvancedBuilder({
             </div>
 
             <div className="border-t border-slate-800 pt-3">
-              <div className="mb-2 text-xs font-semibold text-slate-300">
-                Disabled Init Services on First Boot
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {COMMON_SERVICES.map((svc) => {
-                  const disabled = draft.disabledServices.includes(svc);
-                  return (
-                    <button
-                      key={svc}
-                      type="button"
-                      onClick={() => toggleDisabledService(svc)}
-                      className={`rounded-lg border px-2.5 py-1 font-mono text-xs transition ${
-                        disabled
-                          ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
-                          : "border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700"
-                      }`}
-                    >
-                      {disabled ? `Disabled: ${svc}` : `Enabled: ${svc}`}
-                    </button>
-                  );
-                })}
-              </div>
+              {(() => {
+                const effectiveDisabled = getEffectiveDisabledServices(
+                  draft.role,
+                  roles,
+                  draft.disabledServicesOverride
+                );
+                const isOverridden = draft.disabledServicesOverride !== null;
+                return (
+                  <>
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-semibold text-slate-300">
+                          Disabled Init Services on First Boot
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            isOverridden
+                              ? "bg-amber-500/20 text-amber-200"
+                              : "bg-emerald-500/20 text-emerald-300"
+                          }`}
+                        >
+                          {isOverridden ? "Custom Override" : "Using Role Defaults"}
+                        </span>
+                      </div>
+                      {isOverridden && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              disabledServicesOverride: null,
+                            }))
+                          }
+                          className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+                        >
+                          Reset to Role Defaults
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {COMMON_SERVICES.map((svc) => {
+                        const disabled = effectiveDisabled.includes(svc);
+                        return (
+                          <button
+                            key={svc}
+                            type="button"
+                            onClick={() => toggleDisabledService(svc)}
+                            className={`rounded-lg border px-2.5 py-1 font-mono text-xs transition ${
+                              disabled
+                                ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                                : "border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700"
+                            }`}
+                          >
+                            {disabled ? `Disabled: ${svc}` : `Enabled: ${svc}`}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                );
+              })()}
             </div>
           </div>
         )}
@@ -760,7 +975,7 @@ export function AdvancedBuilder({
                       countryCode: chosen?.country_code ?? prev.countryCode,
                       timezone: chosen?.timezone ?? prev.timezone,
                       autoAdopt: chosen?.auto_adopt ?? prev.autoAdopt,
-                      enrollmentToken: chosen?.enrollment_token ?? "",
+                      enrollmentToken: chosen ? "" : prev.enrollmentToken,
                     }));
                   }}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 disabled:cursor-not-allowed"
@@ -792,6 +1007,7 @@ export function AdvancedBuilder({
                   disabled={!draft.adoptionEnabled}
                   value={draft.enrollmentToken}
                   onChange={(val) => setDraft((prev) => ({ ...prev, enrollmentToken: val }))}
+                  placeholder="Paste one-time enrollment token from site creation or rotation"
                   className="font-mono text-xs"
                   ariaLabel="Reveal site enrollment token"
                 />
@@ -878,17 +1094,32 @@ export function AdvancedBuilder({
               </button>
             </form>
 
-            {draft.addPackages.length > 0 && (
+            {(draft.addPackages.length > 0 || draft.removePackages.length > 0) && (
               <div className="mt-3 flex flex-wrap gap-1.5">
                 {draft.addPackages.map((pkg) => (
                   <span
-                    key={pkg}
+                    key={`add-${pkg}`}
                     className="inline-flex items-center gap-1 rounded-full bg-sky-500/20 px-2.5 py-0.5 font-mono text-xs text-sky-200"
                   >
                     +{pkg}
                     <button
                       type="button"
                       onClick={() => removeFromAdds(pkg)}
+                      className="hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+                {draft.removePackages.map((pkg) => (
+                  <span
+                    key={`rem-${pkg}`}
+                    className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-0.5 font-mono text-xs text-amber-200"
+                  >
+                    -{pkg}
+                    <button
+                      type="button"
+                      onClick={() => removeFromRemoves(pkg)}
                       className="hover:text-white"
                     >
                       <X className="h-3 w-3" />
@@ -931,46 +1162,157 @@ export function AdvancedBuilder({
 
         {/* 6. Raw UCI Defaults Script Editor */}
         {section === "uci" && (
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-sm font-semibold text-slate-100">
-                  Custom `/etc/uci-defaults/99-forge-bootstrap`
-                </h2>
-                <p className="text-xs text-slate-400">
-                  {draft.customUciDefaults
-                    ? `${new TextEncoder().encode(draft.customUciDefaults).length} bytes / 20480 ASU max`
-                    : "Auto-generated from all Network/Wi-Fi/Adoption settings above unless overridden below."}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={handleRefreshUci}
-                disabled={uciLoading}
-                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
-              >
-                <RefreshCw className={`h-3 w-3 ${uciLoading ? "animate-spin" : ""}`} />
-                Generate From Settings
-              </button>
-            </div>
-            <textarea
-              rows={12}
-              value={draft.customUciDefaults ?? ""}
-              onChange={(e) =>
-                setDraft((prev) => ({
-                  ...prev,
-                  customUciDefaults: e.target.value || null,
-                }))
-              }
-              placeholder="# Click 'Generate From Settings' to inspect or override the auto-generated UCI defaults..."
-              className="mt-3 w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-emerald-300 focus:border-indigo-500 focus:outline-none"
-            />
+          <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+            {(() => {
+              const isCustom = draft.useCustomUciOverride;
+              const isStale = Boolean(
+                isCustom &&
+                  draft.customUciSnapshotKey !== null &&
+                  draft.customUciSnapshotKey !== computeSettingsFingerprint(draft)
+              );
+              const displayedBytes = isCustom
+                ? new TextEncoder().encode(draft.customUciDefaults ?? "").length
+                : generatedUciBytes;
+              return (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-sm font-semibold text-slate-100">
+                          First-Boot Script (`/etc/uci-defaults/99-forge-bootstrap`)
+                        </h2>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            isCustom
+                              ? "bg-amber-500/20 text-amber-200"
+                              : "bg-emerald-500/20 text-emerald-300"
+                          }`}
+                        >
+                          {isCustom ? "Submitting: Custom Override" : "Submitting: Auto-Generated"}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-400">
+                        {displayedBytes !== null
+                          ? `${displayedBytes} UTF-8 bytes / 20480 ASU max${
+                              !isCustom && generatedUciFits === false ? " (exceeds ASU limit!)" : ""
+                            }`
+                          : "Auto-generated from Network/Wi-Fi/Role/Adoption settings on build unless you enable Custom Override."}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={handleRefreshUci}
+                        disabled={uciLoading}
+                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${uciLoading ? "animate-spin" : ""}`} />
+                        Generate From Settings
+                      </button>
+                      {!isCustom ? (
+                        <button
+                          type="button"
+                          onClick={handleEditAsCustomOverride}
+                          className="rounded border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25"
+                        >
+                          Edit as Custom Override
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleRevertToAutoGenerated}
+                          className="rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                        >
+                          Revert to Auto-Generated
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {isStale && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+                      <span>
+                        Warning: Role, network, Wi-Fi, or credentials changed after this custom override was branched. Changes above will not affect the image until you revert.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleRevertToAutoGenerated}
+                        className="rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                      >
+                        Revert to Auto-Generated
+                      </button>
+                    </div>
+                  )}
+
+                  {isCustom ? (
+                    <textarea
+                      rows={12}
+                      value={draft.customUciDefaults ?? ""}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          useCustomUciOverride: true,
+                          customUciDefaults: e.target.value,
+                        }))
+                      }
+                      placeholder="# Custom /etc/uci-defaults/99-forge-bootstrap script..."
+                      className="w-full rounded-lg border border-amber-500/40 bg-slate-950 p-3 font-mono text-xs text-amber-200 focus:border-amber-400 focus:outline-none"
+                    />
+                  ) : (
+                    <textarea
+                      readOnly
+                      rows={12}
+                      value={generatedUciPreview ?? ""}
+                      placeholder="# Click 'Generate From Settings' to preview the auto-generated script (submitted automatically from current settings on build)..."
+                      className="w-full rounded-lg border border-slate-800 bg-slate-950/80 p-3 font-mono text-xs text-emerald-300/90 focus:outline-none"
+                    />
+                  )}
+                </>
+              );
+            })()}
           </div>
         )}
       </div>
 
       {/* Right Column: Live Conflict Diff Panel + Build Progress */}
       <div className="space-y-4 xl:col-span-5">
+        {(() => {
+          const isCustom = Boolean(draft.useCustomUciOverride && draft.customUciDefaults?.trim());
+          const isStale = Boolean(
+            draft.useCustomUciOverride &&
+              draft.customUciSnapshotKey !== null &&
+              draft.customUciSnapshotKey !== computeSettingsFingerprint(draft)
+          );
+          return (
+            <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-slate-400">First-Boot Script Source</span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                    isCustom
+                      ? "bg-amber-500/20 text-amber-200"
+                      : "bg-emerald-500/20 text-emerald-300"
+                  }`}
+                >
+                  {isCustom ? "Submitting: Custom Override" : "Submitting: Auto-Generated"}
+                </span>
+              </div>
+              {isStale && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-200">
+                  <span>Custom override predates latest settings edits.</span>
+                  <button
+                    type="button"
+                    onClick={handleRevertToAutoGenerated}
+                    className="font-semibold underline hover:text-amber-100"
+                  >
+                    Revert to Auto-Generated
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         <ConflictDiffPanel
           resolution={resolution}
           loading={resolving}

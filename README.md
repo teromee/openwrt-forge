@@ -97,24 +97,27 @@ flowchart TB
 ## Quick Start (Docker Compose)
 
 ### Prerequisites
-- **Docker** and **Docker Compose v2** (Docker Desktop on Windows/macOS or Docker Engine on Linux; Linux hosts with `/dev/kvm` automatically use hardware acceleration for `x86_64` QEMU runs, while Windows/macOS use TCG emulation out of the box).
+- **Docker** and **Docker Compose v2** (Docker Desktop on Windows/macOS or Docker Engine on Linux; QEMU runs with TCG software emulation out of the box, and Linux hosts with `/dev/kvm` can uncomment the `devices: ["/dev/kvm:/dev/kvm"]` mapping under `qemu-runner` in `docker-compose.yml` for KVM hardware acceleration).
 
 ### Launch the Stack
 
 ```bash
 git clone https://github.com/teromee/openwrt-forge.git
 cd openwrt-forge
+cp .env.example .env   # Set FORGE_OPERATOR_API_KEY before starting
 docker compose up -d --build
 ```
+
+> **Security & Network Exposure**: By default, management ports (`3000`, `8000`, `8085`, `8002`) bind to `127.0.0.1` only and `FORGE_REQUIRE_OPERATOR_AUTH=true` requires `FORGE_OPERATOR_API_KEY` across management API/WebSocket routes (enter it in the Web UI sidebar's **Operator Auth (Session)** box and pass `FORGE_OPERATOR_API_KEY` to MCP). To accept device check-ins from physical LAN routers without exposing operator routes, enable the `fleet-ingress` profile (`docker compose --profile fleet-ingress up -d`), which routes only `/api/v1/health` and `/api/v1/agent/*`.
 
 ### Services & Endpoints
 
 | Service | Container | URL / Port | Purpose |
 | :--- | :--- | :--- | :--- |
-| **Forge Web UI** | `openwrt-forge-web` | `http://localhost:3000` | 5-Step Wizard, Advanced Builder, Build History, Sites, Templates & Fleet Topology |
-| **FastAPI Backend** | `openwrt-forge-api` | `http://localhost:8000/docs` | Interactive OpenAPI docs, REST API, WebSocket build/QEMU streams & Agent endpoints |
-| **Emulated Router LuCI** | `openwrt-forge-qemu-runner` | `http://localhost:8085` | Live OpenWrt LuCI Web UI when **Router Web UI** preview is active |
-| **FastMCP AI Server** | `openwrt-forge-mcp` | `http://localhost:8002/mcp` | Streamable HTTP MCP endpoint (also supports local `stdio` via `docker compose exec`) |
+| **Forge Web UI** | `openwrt-forge-web` | `http://127.0.0.1:3000` | 5-Step Wizard, Advanced Builder, Build History, Sites, Templates & Fleet Topology |
+| **FastAPI Backend** | `openwrt-forge-api` | `http://127.0.0.1:8000/docs` | Interactive OpenAPI docs, REST API, WebSocket build/QEMU streams & Agent endpoints |
+| **Emulated Router LuCI** | `openwrt-forge-qemu-runner` | `http://127.0.0.1:8085` | Live OpenWrt LuCI Web UI when **Router Web UI** preview is active |
+| **FastMCP AI Server** | `openwrt-forge-mcp` | `http://127.0.0.1:8002/mcp` | Streamable HTTP MCP endpoint (also supports local `stdio` via `docker compose exec`) |
 
 > **Tip — Testing Live Fleet Adoption Inside QEMU**: When creating a Fleet Site for local QEMU testing, click **Use Docker QEMU URL** (`http://10.0.2.2:8000`). Any adoption-enabled firmware launched via **Router Web UI** will automatically check into your local Fleet Controller and appear on the **Fleet Topology** map!
 
@@ -122,13 +125,13 @@ docker compose up -d --build
 
 ## Connecting AI Agents (MCP)
 
-Connect Claude Desktop, Antigravity, Cursor, or custom MCP clients via either **Streamable HTTP** or **`stdio`**:
+Connect Claude Desktop, Antigravity, Cursor, or custom MCP clients via either **Streamable HTTP** (`127.0.0.1:8002/mcp`) or **`stdio`**:
 
 ```json
 {
   "mcpServers": {
     "openwrt-forge-http": {
-      "url": "http://localhost:8002/mcp"
+      "url": "http://127.0.0.1:8002/mcp"
     },
     "openwrt-forge-stdio": {
       "command": "docker",
@@ -154,8 +157,8 @@ Connect Claude Desktop, Antigravity, Cursor, or custom MCP clients via either **
 
 ```text
 openwrt-forge/
-├── docker-compose.yml               # 4-service stack (api, web, qemu-runner, mcp) + forge_data volume
-├── HANDOFF.md                       # Complete Architecture & Schema Design Specification
+├── docker-compose.yml               # 4-service stack (api, web, qemu-runner, mcp) + optional fleet-ingress
+├── HANDOFF.md                       # Architecture, Schema Design & Verification Matrix
 ├── agent/                           # Embedded OpenWrt target scripts (<20 KB ASU defaults budget)
 │   ├── 99-forge-bootstrap.sh.j2     # Jinja2 /etc/uci-defaults first-boot provisioner
 │   ├── forge-agent.sh               # POSIX /bin/sh inform, config pull, SHA-256 & 45s rollback agent
@@ -164,12 +167,14 @@ openwrt-forge/
 │   ├── alembic/                     # Schema migrations (8 SQLite WAL tables)
 │   ├── app/
 │   │   ├── data/toh_seed.json       # Offline Table of Hardware seed cache
+│   │   ├── data/profile_mappings.json # Audited ToH -> canonical ASU profile mappings
 │   │   ├── db/                      # Models & SQLite WAL session management
 │   │   ├── routers/                 # health, builder, builds, qemu, sites, controller
 │   │   ├── schemas/                 # Strict Pydantic v2 models & shell-safe validators
 │   │   └── services/                # ToH sync, ASU client, apk/opkg parser, conflict resolver,
 │   │                                # UCI generator, build & QEMU orchestrators, config compiler
-│   └── tests/                       # 48 unit & integration tests (pytest + httpx MockTransport)
+│   └── tests/                       # Backend test suite (pytest + httpx MockTransport)
+├── docker/agent-ingress/            # Device-only reverse proxy (/api/v1/health, /api/v1/agent/*)
 ├── docker/qemu-runner/              # Headless QEMU x86_64/aarch64 harness, socat bridge & LuCI preview
 ├── frontend/                        # React 19 + TypeScript + Vite 6 + Tailwind CSS v4 SPA
 └── mcp-server/                      # Standalone FastMCP server (Streamable HTTP + stdio)
@@ -187,7 +192,7 @@ python -m venv .venv
 # Windows: .\.venv\Scripts\activate   |   Linux/macOS: source .venv/bin/activate
 pip install -e ".[dev]"
 
-# Run full test suite (48 tests)
+# Run full test suite
 pytest -v
 
 # Lint backend, QEMU runner, and MCP server
@@ -199,7 +204,7 @@ ruff check app tests ../docker/qemu-runner/runner.py ../mcp-server/server.py
 ```bash
 cd frontend
 npm install
-npm run dev      # Local dev server on http://localhost:5173 (proxies /api to :8000)
+npm run dev      # Local dev server on http://localhost:3000 (proxies /api to :8000)
 npm run build    # TypeScript typecheck + production bundle
 ```
 
@@ -207,9 +212,9 @@ npm run build    # TypeScript typecheck + production bundle
 
 ## Project Roadmap
 
-- [x] **Phase 1 — Core Foundation & Conflict Engine**: Monorepo, 8-table SQLite WAL schema + Alembic migrations, offline/incremental OpenWrt ToH cache, version-aware `apk`/`opkg` index parser, and deterministic 3-Bucket Conflict Resolution Engine.
-- [x] **Phase 2 — Firmware Build Orchestrator & Dual-Mode UI**: OpenWrt ASU v1 build pipeline, SHA-256 verification, `/etc/uci-defaults/99-forge-bootstrap` generator, guarded 5-Step Simple Wizard, and bidirectional Advanced Builder.
-- [x] **Phase 3A — Docker QEMU Pre-Flight & Live Router Web UI**: Headless `qemu-system-x86_64` / `aarch64` runner, hardware kmod filtering, per-build shadow image caching, 6-point verification suite, live WebSocket `ttyS0` console, and interactive LuCI Web UI preview (`:8085`).
-- [x] **Phase 4 — Fleet Adoption Controller & FastMCP Server**: POSIX `forge-agent` with SHA-256 config verification & 45-second connectivity rollback, Config Templates with revision cascading, interactive SVG Fleet Topology view, audit event stream, and 16-tool FastMCP server.
+- [x] **Phase 1 — Core Foundation & Conflict Engine**: Monorepo, 8-table SQLite WAL schema + Alembic migrations, offline/incremental OpenWrt ToH cache + canonical 22-device mapping, version-aware `apk`/`opkg` index parser, and deterministic 3-Bucket Conflict Resolution Engine.
+- [x] **Phase 2 — Firmware Build Orchestrator & Dual-Mode UI**: OpenWrt ASU v1 build pipeline, mandatory 64-hex SHA-256 verification, `/etc/uci-defaults/99-forge-bootstrap` generator, guarded 5-Step Simple Wizard, and bidirectional Advanced Builder.
+- [x] **Phase 3A — Docker QEMU Pre-Flight & Live Router Web UI**: Headless `qemu-system-x86_64` / `aarch64` runner, hardware kmod filtering, per-build shadow image caching, 6-point verification suite, live WebSocket `ttyS0` console, and interactive LuCI Web UI preview (`127.0.0.1:8085`).
+- [x] **Phase 4 — Fleet Adoption Controller & FastMCP Server**: POSIX `forge-agent` with SHA-256 config verification & 45-second monotonic rollback, Config Templates with revision cascading, interactive SVG Fleet Topology view, append-only audit events, and 16-tool FastMCP server.
 - [ ] **Phase 3B — Physical MediaTek Filogic UART/TFTP HIL Bench** *(Hardware Pending)*: Host-native `hil-bridge` (`pyserial` 3.3V TTL UART `115200 8N1` + UDP TFTP) for RAM-only `initramfs` (`tftpboot` + `bootm`) 9-point real-radio & DSA VLAN testing on MediaTek MT7981BA routers (Cudy WR3000S v1 / RE3000).
-- [ ] **Phase 5 — Local Docker ImageBuilder & Custom On-Router Web UI**: On-demand `openwrt/imagebuilder` container engine for offline builds and `FILES=` rootfs overlays, plus a lightweight `luci-theme-forge` / `luci-app-forge` on-router adoption dashboard.
+- [ ] **Phase 5 — Local Docker ImageBuilder & Custom On-Router Web UI** *(HTTP 501 — No Remote ASU Fallback)*: On-demand `openwrt/imagebuilder` container engine for offline builds and `FILES=` rootfs overlays (`local_imagebuilder` currently rejects builds with `501` rather than falling back to remote ASU), plus a lightweight `luci-theme-forge` / `luci-app-forge` on-router adoption dashboard.

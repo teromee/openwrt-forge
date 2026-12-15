@@ -9,13 +9,40 @@ from typing import Any
 
 import httpx
 
-from app.schemas.builder import TohDevice, TohSearchResponse
+from app.schemas.builder import ProfileCandidate, TohDevice, TohSearchResponse
 
 _NUM_RE = re.compile(r"(\d+(?:\.\d+)?)")
 _CUDY_3000_RE = re.compile(r"\b(WR3000|TR3000|RE3000)", re.IGNORECASE)
 _KEY_NORM_RE = re.compile(r"[^a-z0-9]")
 
 SEED_FILE = Path(__file__).resolve().parents[1] / "data" / "toh_seed.json"
+PROFILE_MAPPINGS_FILE = Path(__file__).resolve().parents[1] / "data" / "profile_mappings.json"
+
+
+def _load_profile_mappings(
+    mapping_path: Path = PROFILE_MAPPINGS_FILE,
+) -> dict[tuple[str, str, str, str, str], dict[str, Any]]:
+    if not mapping_path.exists():
+        return {}
+    try:
+        raw = json.loads(mapping_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, list):
+        return {}
+    mappings: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        key = (
+            _to_str(item.get("brand")).lower(),
+            _to_str(item.get("model")).lower(),
+            _to_str(item.get("version")).lower(),
+            _to_str(item.get("target")).lower(),
+            _to_str(item.get("subtarget")).lower(),
+        )
+        mappings[key] = item
+    return mappings
 
 
 def _norm_key(key: str) -> str:
@@ -43,6 +70,24 @@ def _to_float_mb(val: Any) -> float | None:
         return None
 
 
+def _parse_candidates(raw: Any) -> list[ProfileCandidate]:
+    if not isinstance(raw, list):
+        return []
+    candidates: list[ProfileCandidate] = []
+    for item in raw:
+        if isinstance(item, ProfileCandidate):
+            candidates.append(item)
+        elif isinstance(item, dict) and item.get("id"):
+            candidates.append(
+                ProfileCandidate(
+                    id=_to_str(item.get("id")),
+                    label=_to_str(item.get("label")) or _to_str(item.get("id")),
+                    layout=_to_str(item.get("layout")),
+                )
+            )
+    return candidates
+
+
 def _build_device_warnings(device: TohDevice) -> list[str]:
     warnings: list[str] = []
     if device.flash_mb is not None and device.flash_mb <= 8:
@@ -56,6 +101,10 @@ def _build_device_warnings(device: TohDevice) -> list[str]:
     if device.brand.lower() == "cudy" and _CUDY_3000_RE.search(device.model):
         warnings.append(
             "Hardware revision notice: late-2025 Cudy 3000-series units with F50L1G41LC SPI-NAND flash require OpenWrt >= 24.10.5."
+        )
+    if device.profile_status == "ambiguous":
+        warnings.append(
+            "Multiple installation layouts exist for this hardware; select the matching layout variant before building."
         )
     return warnings
 
@@ -87,7 +136,15 @@ def _device_to_canonical_dict(dev: TohDevice) -> dict[str, Any]:
         "comments": dev.comments,
         "installationmethod": dev.installation_method,
         "recoverymethod": dev.recovery_method,
+        "asu_profile": dev.asu_profile,
+        "install_layout": dev.install_layout,
+        "reviewed_release": dev.reviewed_release,
+        "profile_status": dev.profile_status,
+        "candidate_profiles": [c.model_dump() for c in dev.candidate_profiles],
     }
+
+
+_REVIEWED_MAPPINGS = _load_profile_mappings()
 
 
 class TohService:
@@ -176,6 +233,39 @@ class TohService:
             )
             if not (dev.brand or dev.model):
                 continue
+
+            row_status = _to_str(row.get("profilestatus"))
+            row_profile = _to_str(row.get("asuprofile"))
+            row_layout = _to_str(row.get("installlayout"))
+            row_rel = _to_str(row.get("reviewedrelease"))
+            row_cands = _parse_candidates(row.get("candidateprofiles"))
+
+            reviewed = _REVIEWED_MAPPINGS.get(_device_key(dev))
+            if reviewed is not None:
+                dev.asu_profile = row_profile or _to_str(reviewed.get("asu_profile"))
+                dev.install_layout = row_layout or _to_str(reviewed.get("install_layout"))
+                dev.reviewed_release = row_rel or _to_str(reviewed.get("reviewed_release"))
+                status_val = row_status or _to_str(reviewed.get("profile_status")) or "verified"
+                dev.profile_status = (
+                    status_val
+                    if status_val in ("verified", "ambiguous", "unverified")
+                    else "unverified"
+                )
+                dev.candidate_profiles = row_cands or _parse_candidates(
+                    reviewed.get("candidate_profiles")
+                )
+            else:
+                dev.asu_profile = row_profile
+                dev.install_layout = row_layout
+                dev.reviewed_release = row_rel
+                if row_status in ("verified", "ambiguous", "unverified"):
+                    dev.profile_status = row_status  # type: ignore[assignment]
+                elif row_profile:
+                    dev.profile_status = "verified"
+                else:
+                    dev.profile_status = "unverified"
+                dev.candidate_profiles = row_cands
+
             dev.warnings = _build_device_warnings(dev)
             devices.append(dev)
         return devices
@@ -268,9 +358,22 @@ class TohService:
                 if key not in existing_map:
                     existing_map[key] = canonical
                     added += 1
-                elif existing_map[key] != canonical:
-                    existing_map[key] = canonical
-                    updated += 1
+                else:
+                    prev_entry = existing_map[key]
+                    if prev_entry.get("profile_status") in ("verified", "ambiguous"):
+                        if not canonical.get("asu_profile") and prev_entry.get("asu_profile"):
+                            canonical["asu_profile"] = prev_entry["asu_profile"]
+                        if not canonical.get("install_layout") and prev_entry.get("install_layout"):
+                            canonical["install_layout"] = prev_entry["install_layout"]
+                        if not canonical.get("reviewed_release") and prev_entry.get("reviewed_release"):
+                            canonical["reviewed_release"] = prev_entry["reviewed_release"]
+                        if canonical.get("profile_status") == "unverified":
+                            canonical["profile_status"] = prev_entry["profile_status"]
+                        if not canonical.get("candidate_profiles") and prev_entry.get("candidate_profiles"):
+                            canonical["candidate_profiles"] = prev_entry["candidate_profiles"]
+                    if prev_entry != canonical:
+                        existing_map[key] = canonical
+                        updated += 1
 
             merged_devices = self.parse_toh_json(list(existing_map.values()))
             self._write_devices_cache(merged_devices)

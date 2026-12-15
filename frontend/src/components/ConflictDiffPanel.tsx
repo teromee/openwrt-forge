@@ -48,6 +48,22 @@ export function ConflictDiffPanel({ resolution, loading, onResolveHardConflict }
             </span>{" "}
             ({resolution.openwrt_version})
           </p>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px]">
+            <span
+              className={`rounded-full px-2 py-0.5 font-semibold ${
+                resolution.resolution_source === "versioned_index"
+                  ? "bg-emerald-500/20 text-emerald-300"
+                  : "bg-amber-500/20 text-amber-300"
+              }`}
+            >
+              {resolution.resolution_source === "versioned_index"
+                ? "Versioned Index"
+                : "Built-in Rules Estimate"}
+            </span>
+            {resolution.resolution_note && (
+              <span className="text-slate-400">{resolution.resolution_note}</span>
+            )}
+          </div>
         </div>
         {resolution.can_build ? (
           <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-300">
@@ -82,20 +98,41 @@ export function ConflictDiffPanel({ resolution, loading, onResolveHardConflict }
               </div>
               {onResolveHardConflict && (
                 <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onResolveHardConflict(hc.package_a, hc.package_b)}
-                    className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
-                  >
-                    Keep {hc.package_a}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onResolveHardConflict(hc.package_b, hc.package_a)}
-                    className="rounded bg-slate-700 px-2.5 py-1 text-xs font-medium text-slate-100 hover:bg-slate-600"
-                  >
-                    Keep {hc.package_b}
-                  </button>
+                  {hc.package_b.startsWith("-") && hc.options.length >= 2 ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onResolveHardConflict(hc.options[0], hc.package_a)}
+                        className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+                      >
+                        {hc.options[0]}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onResolveHardConflict(hc.options[1], hc.package_b)}
+                        className="rounded bg-slate-700 px-2.5 py-1 text-xs font-medium text-slate-100 hover:bg-slate-600"
+                      >
+                        {hc.options[1]}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onResolveHardConflict(hc.package_a, hc.package_b)}
+                        className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+                      >
+                        Keep {hc.package_a}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onResolveHardConflict(hc.package_b, hc.package_a)}
+                        className="rounded bg-slate-700 px-2.5 py-1 text-xs font-medium text-slate-100 hover:bg-slate-600"
+                      >
+                        Keep {hc.package_b}
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>

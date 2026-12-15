@@ -221,3 +221,271 @@ def test_phase4_fleet_controller_templates_config_rollback_and_topology(tmp_path
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
+
+
+def test_phase4_controller_security_boundaries_cycles_and_suspension(tmp_path: Path) -> None:
+    engine = create_db_engine(f"sqlite:///{(tmp_path / 'phase4_sec.db').as_posix()}")
+    init_db(engine)
+    TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    def _override_get_db():
+        db = TestSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        with TestClient(app) as client:
+            site_a = client.post(
+                "/api/v1/sites",
+                json={"name": "Site Alpha", "country_code": "US", "auto_adopt": False},
+            ).json()
+            site_b = client.post(
+                "/api/v1/sites",
+                json={"name": "Site Beta", "country_code": "US", "auto_adopt": True},
+            ).json()
+
+            tpl_a = client.post(
+                "/api/v1/templates",
+                json={
+                    "site_id": site_a["id"],
+                    "name": "Alpha AP",
+                    "role": "smart_ap",
+                    "wireless_schema_json": {"ssid": "AlphaWiFi", "encryption": "none"},
+                },
+            ).json()
+            tpl_b = client.post(
+                "/api/v1/templates",
+                json={
+                    "site_id": site_b["id"],
+                    "name": "Beta AP",
+                    "role": "smart_ap",
+                    "wireless_schema_json": {"ssid": "BetaWiFi", "encryption": "none"},
+                },
+            ).json()
+
+            gw_b = client.post(
+                "/api/v1/agent/inform",
+                json={
+                    "mac_address": "aa:bb:cc:bb:00:01",
+                    "hostname": "beta-gw",
+                    "site_id": site_b["id"],
+                    "role": "router",
+                    "enrollment_token": site_b["enrollment_token"],
+                },
+            ).json()
+
+            # Discover device in Site A (pending_adoption)
+            dev_a_inf = client.post(
+                "/api/v1/agent/inform",
+                json={
+                    "mac_address": "aa:bb:cc:aa:00:01",
+                    "hostname": "alpha-ap-01",
+                    "site_id": site_a["id"],
+                    "role": "smart_ap",
+                    "enrollment_token": site_a["enrollment_token"],
+                },
+            )
+            assert dev_a_inf.status_code == 200
+            dev_a_id = dev_a_inf.json()["device_id"]
+
+            # Cross-site inform during pending_adoption -> 403, no state change
+            wrong_site_inf = client.post(
+                "/api/v1/agent/inform",
+                json={
+                    "mac_address": "aa:bb:cc:aa:00:01",
+                    "site_id": site_b["id"],
+                    "enrollment_token": site_b["enrollment_token"],
+                },
+            )
+            assert wrong_site_inf.status_code == 403
+            dev_a_check = client.get(f"/api/v1/devices/{dev_a_id}").json()
+            assert dev_a_check["site_id"] == site_a["id"]
+            assert dev_a_check["adoption_state"] == "pending_adoption"
+
+            # Cross-site template / uplink on adopt and patch -> 422, state unchanged
+            assert (
+                client.post(
+                    f"/api/v1/devices/{dev_a_id}/adopt",
+                    json={"template_id": tpl_b["id"]},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    f"/api/v1/devices/{dev_a_id}/adopt",
+                    json={"uplink_device_id": gw_b["device_id"]},
+                ).status_code
+                == 422
+            )
+            assert client.get(f"/api/v1/devices/{dev_a_id}").json()["adoption_state"] == "pending_adoption"
+
+            # Adopt properly with tpl_a -> adopting; wrong-site inform during adopting still -> 403
+            adopt_ok = client.post(
+                f"/api/v1/devices/{dev_a_id}/adopt",
+                json={"template_id": tpl_a["id"], "role": "smart_ap"},
+            )
+            assert adopt_ok.status_code == 200
+            assert adopt_ok.json()["adoption_state"] == "adopting"
+
+            wrong_adopting = client.post(
+                "/api/v1/agent/inform",
+                json={
+                    "mac_address": "aa:bb:cc:aa:00:01",
+                    "site_id": site_b["id"],
+                    "enrollment_token": site_b["enrollment_token"],
+                },
+            )
+            assert wrong_adopting.status_code == 403
+
+            # Legitimate Site A inform issues device_secret
+            inf_secret = client.post(
+                "/api/v1/agent/inform",
+                json={
+                    "mac_address": "aa:bb:cc:aa:00:01",
+                    "site_id": site_a["id"],
+                    "enrollment_token": site_a["enrollment_token"],
+                },
+            )
+            assert inf_secret.status_code == 200
+            secret_a = inf_secret.json()["device_secret"]
+            assert secret_a
+
+            # Subsequent inform without Bearer secret -> 401; wrong Bearer -> 401
+            no_secret = client.post(
+                "/api/v1/agent/inform",
+                json={
+                    "mac_address": "aa:bb:cc:aa:00:01",
+                    "site_id": site_a["id"],
+                    "enrollment_token": site_a["enrollment_token"],
+                },
+            )
+            assert no_secret.status_code == 401
+            wrong_secret = client.post(
+                "/api/v1/agent/inform",
+                headers={"Authorization": "Bearer wrong-secret"},
+                json={
+                    "mac_address": "aa:bb:cc:aa:00:01",
+                    "site_id": site_a["id"],
+                    "enrollment_token": site_a["enrollment_token"],
+                },
+            )
+            assert wrong_secret.status_code == 401
+
+            # Cross-site template / uplink via PATCH & push-config -> 422 without partial mutation
+            assert (
+                client.patch(
+                    f"/api/v1/devices/{dev_a_id}",
+                    json={"hostname": "should-not-stick", "template_id": tpl_b["id"]},
+                ).status_code
+                == 422
+            )
+            assert client.get(f"/api/v1/devices/{dev_a_id}").json()["hostname"] == "alpha-ap-01"
+            assert (
+                client.patch(
+                    f"/api/v1/devices/{dev_a_id}",
+                    json={"uplink_device_id": gw_b["device_id"]},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    f"/api/v1/devices/{dev_a_id}/push-config",
+                    json={"template_id": tpl_b["id"]},
+                ).status_code
+                == 422
+            )
+
+            # Auto-adopt two more devices in Site A for 2-node and 3-node uplink cycle checks
+            site_a_auto = client.post(
+                "/api/v1/sites",
+                json={"name": "Site Cycles", "country_code": "US", "auto_adopt": True},
+            ).json()
+            ids = []
+            for idx in range(1, 4):
+                r = client.post(
+                    "/api/v1/agent/inform",
+                    json={
+                        "mac_address": f"aa:bb:cc:cc:00:0{idx}",
+                        "hostname": f"cycle-node-{idx}",
+                        "site_id": site_a_auto["id"],
+                        "role": "mesh_node",
+                        "enrollment_token": site_a_auto["enrollment_token"],
+                    },
+                ).json()
+                ids.append(r["device_id"])
+            n1, n2, n3 = ids
+            assert client.patch(f"/api/v1/devices/{n2}", json={"uplink_device_id": n1}).status_code == 200
+            assert client.patch(f"/api/v1/devices/{n3}", json={"uplink_device_id": n2}).status_code == 200
+
+            # 2-node cycle: n1 -> n2 while n2 -> n1
+            assert client.patch(f"/api/v1/devices/{n1}", json={"uplink_device_id": n2}).status_code == 422
+            # 3-node cycle: n1 -> n3 while n3 -> n2 -> n1
+            assert client.patch(f"/api/v1/devices/{n1}", json={"uplink_device_id": n3}).status_code == 422
+            # Valid reparenting succeeds: n3 -> n1
+            assert client.patch(f"/api/v1/devices/{n3}", json={"uplink_device_id": n1}).status_code == 200
+
+            # Failed revision suspension lifecycle on dev_a
+            assert client.get(
+                f"/api/v1/agent/config/{dev_a_id}",
+                headers={"Authorization": f"Bearer {secret_a}"},
+            ).status_code == 200
+            assert (
+                client.post(
+                    "/api/v1/agent/ack",
+                    headers={"Authorization": f"Bearer {secret_a}"},
+                    json={"device_id": dev_a_id, "config_version_applied": 1, "status": "ok"},
+                ).status_code
+                == 200
+            )
+            pushed = client.post(f"/api/v1/devices/{dev_a_id}/push-config", json={}).json()
+            assert pushed["config_version_desired"] == 2
+
+            assert (
+                client.post(
+                    "/api/v1/agent/ack",
+                    headers={"Authorization": f"Bearer {secret_a}"},
+                    json={
+                        "device_id": dev_a_id,
+                        "config_version_applied": 2,
+                        "status": "rolled_back",
+                        "error_detail": "Unreachable",
+                    },
+                ).status_code
+                == 200
+            )
+            # Suspended v2 -> GET config returns 409 and inform reports desired == applied (1)
+            assert (
+                client.get(
+                    f"/api/v1/agent/config/{dev_a_id}",
+                    headers={"Authorization": f"Bearer {secret_a}"},
+                ).status_code
+                == 409
+            )
+            inf_suspended = client.post(
+                "/api/v1/agent/inform",
+                headers={"Authorization": f"Bearer {secret_a}"},
+                json={
+                    "mac_address": "aa:bb:cc:aa:00:01",
+                    "site_id": site_a["id"],
+                    "config_version_applied": 1,
+                },
+            ).json()
+            assert inf_suspended["config_version_desired"] == 1
+
+            # Explicit operator push clears suspension and increments desired to 3
+            re_pushed = client.post(f"/api/v1/devices/{dev_a_id}/push-config", json={}).json()
+            assert re_pushed["config_version_desired"] == 3
+            assert (
+                client.get(
+                    f"/api/v1/agent/config/{dev_a_id}",
+                    headers={"Authorization": f"Bearer {secret_a}"},
+                ).status_code
+                == 200
+            )
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+

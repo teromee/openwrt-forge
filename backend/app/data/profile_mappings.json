@@ -1,0 +1,288 @@
+[
+  {
+    "brand": "Cudy",
+    "model": "WR3000S",
+    "version": "v1",
+    "target": "mediatek",
+    "subtarget": "filogic",
+    "asu_profile": "cudy_wr3000s-v1",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Cudy",
+    "model": "WR3000",
+    "version": "v1",
+    "target": "mediatek",
+    "subtarget": "filogic",
+    "asu_profile": "cudy_wr3000-v1",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Cudy",
+    "model": "RE3000",
+    "version": "v1",
+    "target": "mediatek",
+    "subtarget": "filogic",
+    "asu_profile": "cudy_re3000-v1",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Cudy",
+    "model": "TR3000",
+    "version": "v1",
+    "target": "mediatek",
+    "subtarget": "filogic",
+    "asu_profile": "cudy_tr3000-v1",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "GL.iNet",
+    "model": "GL-MT3000",
+    "version": "Beryl AX",
+    "target": "mediatek",
+    "subtarget": "filogic",
+    "asu_profile": "glinet_gl-mt3000",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "GL.iNet",
+    "model": "GL-MT6000",
+    "version": "Flint 2",
+    "target": "mediatek",
+    "subtarget": "filogic",
+    "asu_profile": "glinet_gl-mt6000",
+    "install_layout": "emmc",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "TP-Link",
+    "model": "Archer C7",
+    "version": "v5",
+    "target": "ath79",
+    "subtarget": "generic",
+    "asu_profile": "tplink_archer-c7-v5",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "TP-Link",
+    "model": "Archer AX23",
+    "version": "v1",
+    "target": "ramips",
+    "subtarget": "mt7621",
+    "asu_profile": "tplink_archer-ax23-v1",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "TP-Link",
+    "model": "EAP225-Outdoor",
+    "version": "v1",
+    "target": "ath79",
+    "subtarget": "generic",
+    "asu_profile": "tplink_eap225-outdoor-v1",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "TP-Link",
+    "model": "TL-WR841N",
+    "version": "v13",
+    "target": "ramips",
+    "subtarget": "mt76x8",
+    "asu_profile": "tplink_tl-wr841n-v13",
+    "install_layout": "standard",
+    "reviewed_release": "23.05.5",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Linksys",
+    "model": "E8450",
+    "version": "UBI",
+    "target": "mediatek",
+    "subtarget": "mt7622",
+    "asu_profile": "linksys_e8450-ubi",
+    "install_layout": "ubi",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Belkin",
+    "model": "RT3200",
+    "version": "UBI",
+    "target": "mediatek",
+    "subtarget": "mt7622",
+    "asu_profile": "linksys_e8450-ubi",
+    "install_layout": "ubi",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Netgear",
+    "model": "WAX202",
+    "version": "v1",
+    "target": "ramips",
+    "subtarget": "mt7621",
+    "asu_profile": "netgear_wax202",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Netgear",
+    "model": "WAX206",
+    "version": "v1",
+    "target": "mediatek",
+    "subtarget": "mt7622",
+    "asu_profile": "netgear_wax206",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Netgear",
+    "model": "R7800",
+    "version": "v1",
+    "target": "ipq806x",
+    "subtarget": "generic",
+    "asu_profile": "netgear_r7800",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Xiaomi",
+    "model": "AX3000T",
+    "version": "v1",
+    "target": "mediatek",
+    "subtarget": "filogic",
+    "asu_profile": "",
+    "install_layout": "",
+    "reviewed_release": "25.12.0",
+    "profile_status": "ambiguous",
+    "candidate_profiles": [
+      {
+        "id": "xiaomi_mi-router-ax3000t",
+        "label": "Stock Bootloader Layout (xiaomi_mi-router-ax3000t)",
+        "layout": "stock"
+      },
+      {
+        "id": "xiaomi_mi-router-ax3000t-ubootmod",
+        "label": "OpenWrt U-Boot Mod Layout (xiaomi_mi-router-ax3000t-ubootmod)",
+        "layout": "ubootmod"
+      }
+    ]
+  },
+  {
+    "brand": "Xiaomi",
+    "model": "AX3600",
+    "version": "v1",
+    "target": "qualcommax",
+    "subtarget": "ipq807x",
+    "asu_profile": "xiaomi_ax3600",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Ubiquiti",
+    "model": "UniFi 6 Lite",
+    "version": "U6-Lite",
+    "target": "ramips",
+    "subtarget": "mt7621",
+    "asu_profile": "ubnt_unifi-6-lite",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Ubiquiti",
+    "model": "UniFi AC Pro",
+    "version": "UAP-AC-PRO",
+    "target": "ath79",
+    "subtarget": "generic",
+    "asu_profile": "ubnt_unifiac-pro",
+    "install_layout": "standard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "FriendlyElec",
+    "model": "NanoPi R4S",
+    "version": "4GB",
+    "target": "rockchip",
+    "subtarget": "armv8",
+    "asu_profile": "",
+    "install_layout": "",
+    "reviewed_release": "25.12.0",
+    "profile_status": "ambiguous",
+    "candidate_profiles": [
+      {
+        "id": "friendlyarm_nanopi-r4s",
+        "label": "Standard Unique-MAC Edition (friendlyarm_nanopi-r4s)",
+        "layout": "standard"
+      },
+      {
+        "id": "friendlyarm_nanopi-r4s-enterprise",
+        "label": "Enterprise EEPROM-MAC Edition (friendlyarm_nanopi-r4s-enterprise)",
+        "layout": "enterprise"
+      }
+    ]
+  },
+  {
+    "brand": "Raspberry Pi",
+    "model": "4 Model B",
+    "version": "v1",
+    "target": "bcm27xx",
+    "subtarget": "bcm2711",
+    "asu_profile": "rpi-4",
+    "install_layout": "sdcard",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  },
+  {
+    "brand": "Generic",
+    "model": "x86-64",
+    "version": "QEMU / PC",
+    "target": "x86",
+    "subtarget": "64",
+    "asu_profile": "generic",
+    "install_layout": "disk",
+    "reviewed_release": "25.12.0",
+    "profile_status": "verified",
+    "candidate_profiles": []
+  }
+]

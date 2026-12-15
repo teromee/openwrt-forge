@@ -9,11 +9,16 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.db.models import Site
+from app.db.models import AdoptionEvent, Device, Site
 from app.db.session import get_db
 from app.schemas.sites import SiteCreate, SiteCreateResponse, SiteRead, SiteUpdate
+from app.security import require_operator_auth
 
-router = APIRouter(prefix="/api/v1/sites", tags=["sites"])
+router = APIRouter(
+    prefix="/api/v1/sites",
+    tags=["sites"],
+    dependencies=[Depends(require_operator_auth)],
+)
 
 
 def _hash_token(token: str) -> str:
@@ -37,7 +42,7 @@ def create_site(
         timezone=payload.timezone.strip(),
         country_code=payload.country_code.upper(),
         controller_url=payload.controller_url.rstrip("/"),
-        enrollment_token=raw_token,
+        enrollment_token=None,
         enrollment_token_hash=_hash_token(raw_token),
         auto_adopt=payload.auto_adopt,
     )
@@ -107,7 +112,7 @@ def rotate_site_token(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Site not found")
 
     raw_token = secrets.token_urlsafe(24)
-    site.enrollment_token = raw_token
+    site.enrollment_token = None
     site.enrollment_token_hash = _hash_token(raw_token)
     db.commit()
     db.refresh(site)
@@ -132,5 +137,39 @@ def delete_site(
     site = db.get(Site, site_id)
     if site is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Site not found")
+
+    site_devices = list(db.scalars(select(Device).where(Device.site_id == site_id)).all())
+    dev_by_id = {d.id: d for d in site_devices}
+    if dev_by_id:
+        events = list(
+            db.scalars(
+                select(AdoptionEvent).where(AdoptionEvent.device_id.in_(list(dev_by_id.keys())))
+            ).all()
+        )
+        for ev in events:
+            dev = dev_by_id.get(ev.device_id or "")
+            new_payload = dict(ev.payload_json or {})
+            if dev is not None:
+                new_payload.setdefault("archived_device_id", dev.id)
+                new_payload.setdefault("archived_device_hostname", dev.hostname)
+                new_payload.setdefault("archived_device_mac", dev.mac_address)
+            new_payload.setdefault("archived_site_id", site.id)
+            new_payload.setdefault("archived_site_name", site.name)
+            ev.payload_json = new_payload
+            ev.device_id = None
+
+    db.add(
+        AdoptionEvent(
+            device_id=None,
+            event_type="site_deleted",
+            severity="warning",
+            payload_json={
+                "archived_site_id": site.id,
+                "archived_site_name": site.name,
+                "deleted_device_count": len(site_devices),
+            },
+        )
+    )
+    db.flush()
     db.delete(site)
     db.commit()

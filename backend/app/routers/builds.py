@@ -28,11 +28,45 @@ from app.schemas.builds import (
 )
 from app.schemas.enums import BuildEngine, BuildStatus
 from app.schemas.qemu import QemuRunCreate
-from app.services.build_orchestrator import BuildOrchestrator, HardConflictError, build_event_hub
+from app.security import (
+    require_operator_auth,
+    require_operator_auth_or_query,
+    verify_ws_operator_auth,
+)
+from app.services.asu_client import AsuMetadataService, _validate_path_segment, parse_full_target
+from app.services.build_orchestrator import (
+    BuildOrchestrator,
+    HardConflictError,
+    UnsupportedEngineError,
+    build_event_hub,
+)
 from app.services.qemu_orchestrator import QemuOrchestrator, qemu_event_hub
 from app.services.uci_generator import UciGeneratorService
 
 router = APIRouter(prefix="/api/v1", tags=["builds"])
+
+
+def _serialize_build(build: FirmwareBuild) -> FirmwareBuildRead:
+    raw_uci = build.uci_defaults_script
+    return FirmwareBuildRead(
+        id=build.id,
+        target=build.target,
+        profile=build.profile,
+        openwrt_version=build.openwrt_version,
+        role=build.role,
+        builder_mode=build.builder_mode,
+        engine=build.engine,
+        requested_packages_json=list(build.requested_packages_json or []),
+        resolved_packages_json=list(build.resolved_packages_json or []),
+        conflict_report_json=dict(build.conflict_report_json or {}),
+        has_uci_defaults=bool(raw_uci),
+        uci_defaults_size_bytes=len(raw_uci.encode("utf-8")) if raw_uci else None,
+        asu_request_hash=build.asu_request_hash,
+        status=build.status,
+        artifacts_json=list(build.artifacts_json or []),
+        qemu_run_id=build.qemu_run_id,
+        created_at=build.created_at,
+    )
 
 
 def _get_uci_generator() -> UciGeneratorService:
@@ -42,16 +76,30 @@ def _get_uci_generator() -> UciGeneratorService:
     )
 
 
+def _get_asu_service() -> AsuMetadataService:
+    return AsuMetadataService(
+        cache_dir=settings.asu_cache_dir,
+        base_url=settings.asu_base_url,
+        ttl_seconds=settings.cache_ttl_seconds,
+        downloads_url=settings.openwrt_downloads_url,
+    )
+
+
 def _get_orchestrator() -> BuildOrchestrator:
     return BuildOrchestrator(
         builds_dir=settings.builds_dir,
         asu_base_url=settings.asu_base_url,
         uci_generator=_get_uci_generator(),
         event_hub=build_event_hub,
+        asu_metadata=_get_asu_service(),
     )
 
 
-@router.post("/builder/generate-uci", response_model=UciGenerateResponse)
+@router.post(
+    "/builder/generate-uci",
+    response_model=UciGenerateResponse,
+    dependencies=[Depends(require_operator_auth)],
+)
 def generate_uci(payload: UciGenerateRequest) -> UciGenerateResponse:
     generator = _get_uci_generator()
     try:
@@ -60,15 +108,73 @@ def generate_uci(payload: UciGenerateRequest) -> UciGenerateResponse:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.post("/builds", response_model=FirmwareBuildRead, status_code=status.HTTP_201_CREATED)
-def create_build(
+@router.post(
+    "/builds",
+    response_model=FirmwareBuildRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_operator_auth)],
+)
+async def create_build(
     payload: FirmwareBuildCreate,
     background_tasks: BackgroundTasks,
     db: Annotated[Session, Depends(get_db)],
-) -> FirmwareBuild:
+) -> FirmwareBuildRead:
+    if payload.engine == BuildEngine.LOCAL_IMAGEBUILDER:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Local Docker ImageBuilder execution is not yet implemented; remote ASU fallback is disabled for local builds.",
+        )
+
+    try:
+        target_name, subtarget_name = parse_full_target(payload.target)
+        safe_profile = _validate_path_segment("profile", payload.profile)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    asu_service = _get_asu_service()
+    lookup = await asu_service.resolve_or_validate_profile(
+        version=payload.openwrt_version,
+        target=target_name,
+        subtarget=subtarget_name,
+        profile=safe_profile,
+    )
+    if lookup.status in ("unsupported_in_release", "ambiguous"):
+        raise HTTPException(status_code=422, detail=lookup.detail)
+
+    effective_payload = payload
+    if (
+        lookup.status == "verified"
+        and lookup.default_packages
+        and payload.defaults_completeness != "complete"
+    ):
+        effective_payload = payload.model_copy(
+            update={
+                "profile_default_packages": lookup.default_packages,
+                "defaults_completeness": "complete",
+            }
+        )
+
+    arch_packages = lookup.arch_packages or ""
+    if not arch_packages:
+        cached_profiles = asu_service.get_cached_target_profiles(
+            payload.openwrt_version, target_name, subtarget_name
+        )
+        if isinstance(cached_profiles, dict):
+            arch_packages = str(cached_profiles.get("arch_packages", "") or "")
+    if arch_packages:
+        try:
+            await asu_service.get_package_index(payload.openwrt_version, arch_packages)
+        except ValueError:
+            pass
+
     orchestrator = _get_orchestrator()
     try:
-        build = orchestrator.create_build_record(db, payload)
+        build = orchestrator.create_build_record(db, effective_payload)
+    except UnsupportedEngineError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=str(exc),
+        ) from exc
     except HardConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -100,24 +206,38 @@ def create_build(
         else:
             background_tasks.add_task(orchestrator.execute_asu_build, build.id, SessionLocal)
 
-    return build
+    return _serialize_build(build)
 
 
-@router.get("/builds", response_model=list[FirmwareBuildRead])
-def list_builds(db: Annotated[Session, Depends(get_db)], limit: int = 50) -> list[FirmwareBuild]:
+@router.get(
+    "/builds",
+    response_model=list[FirmwareBuildRead],
+    dependencies=[Depends(require_operator_auth)],
+)
+def list_builds(
+    db: Annotated[Session, Depends(get_db)], limit: int = 50
+) -> list[FirmwareBuildRead]:
     stmt = select(FirmwareBuild).order_by(FirmwareBuild.created_at.desc()).limit(limit)
-    return list(db.scalars(stmt).all())
+    return [_serialize_build(b) for b in db.scalars(stmt).all()]
 
 
-@router.get("/builds/{build_id}", response_model=FirmwareBuildRead)
-def get_build(build_id: str, db: Annotated[Session, Depends(get_db)]) -> FirmwareBuild:
+@router.get(
+    "/builds/{build_id}",
+    response_model=FirmwareBuildRead,
+    dependencies=[Depends(require_operator_auth)],
+)
+def get_build(build_id: str, db: Annotated[Session, Depends(get_db)]) -> FirmwareBuildRead:
     build = db.get(FirmwareBuild, build_id)
     if build is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Firmware build not found")
-    return build
+    return _serialize_build(build)
 
 
-@router.delete("/builds/{build_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/builds/{build_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_operator_auth)],
+)
 def delete_build(build_id: str, db: Annotated[Session, Depends(get_db)]) -> None:
     build = db.get(FirmwareBuild, build_id)
     if build is None:
@@ -139,7 +259,10 @@ def delete_build(build_id: str, db: Annotated[Session, Depends(get_db)]) -> None
     db.commit()
 
 
-@router.get("/builds/{build_id}/artifacts/{filename}")
+@router.get(
+    "/builds/{build_id}/artifacts/{filename}",
+    dependencies=[Depends(require_operator_auth_or_query)],
+)
 def download_artifact(build_id: str, filename: str) -> FileResponse:
     safe_name = Path(filename).name
     if safe_name != filename or safe_name in ("", ".", ".."):
@@ -155,6 +278,8 @@ def download_artifact(build_id: str, filename: str) -> FileResponse:
 
 @router.websocket("/ws/builds/{build_id}")
 async def ws_build_events(websocket: WebSocket, build_id: str) -> None:
+    if not await verify_ws_operator_auth(websocket):
+        return
     await websocket.accept()
     queue = build_event_hub.subscribe(build_id)
     try:

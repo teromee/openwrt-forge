@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from app.schemas.enums import DeviceRole, PackageManagerType
@@ -14,6 +16,12 @@ class PackageMeta(BaseModel):
     installed_size_bytes: int | None = None
     description: str = ""
     section: str = ""
+
+
+class ProfileCandidate(BaseModel):
+    id: str
+    label: str
+    layout: str = ""
 
 
 class TohDevice(BaseModel):
@@ -32,6 +40,11 @@ class TohDevice(BaseModel):
     comments: str = ""
     installation_method: str = ""
     recovery_method: str = ""
+    asu_profile: str = ""
+    install_layout: str = ""
+    reviewed_release: str = ""
+    profile_status: Literal["verified", "ambiguous", "unverified"] = "unverified"
+    candidate_profiles: list[ProfileCandidate] = Field(default_factory=list)
     score: float = 0.0
     warnings: list[str] = Field(default_factory=list)
 
@@ -40,6 +53,21 @@ class TohDevice(BaseModel):
         if self.target and self.subtarget:
             return f"{self.target}/{self.subtarget}"
         return self.target
+
+
+class ProfileLookupResponse(BaseModel):
+    status: Literal[
+        "verified",
+        "ambiguous",
+        "unsupported_in_release",
+        "offline_unverified",
+    ]
+    profile: str = ""
+    target: str = ""
+    arch_packages: str = ""
+    default_packages: list[str] = Field(default_factory=list)
+    candidates: list[ProfileCandidate] = Field(default_factory=list)
+    detail: str = ""
 
 
 class TohSearchResponse(BaseModel):
@@ -74,6 +102,8 @@ class PackageResolveRequest(BaseModel):
     profile: str = ""
     role: DeviceRole | None = None
     profile_default_packages: list[str] = Field(default_factory=list)
+    defaults_completeness: Literal["unknown", "partial", "complete"] | None = None
+    use_batman_adv: bool = False
     add_packages: list[str] = Field(default_factory=list)
     remove_packages: list[str] = Field(default_factory=list)
     device_flash_mb: float | None = None
@@ -84,6 +114,9 @@ class PackageResolveResponse(BaseModel):
     openwrt_version: str
     package_manager: PackageManagerType
     role: DeviceRole | None = None
+    defaults_completeness: Literal["unknown", "partial", "complete"] = "unknown"
+    resolution_source: Literal["versioned_index", "builtin_rules_estimate"] = "builtin_rules_estimate"
+    resolution_note: str = ""
     keeping: list[str] = Field(default_factory=list)
     adding: list[str] = Field(default_factory=list)
     auto_dependencies: list[str] = Field(default_factory=list)

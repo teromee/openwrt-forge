@@ -24,6 +24,31 @@ export interface RolePreset {
   disabled_services: string[];
 }
 
+export interface ProfileCandidate {
+  id: string;
+  label: string;
+  layout: string;
+}
+
+export type ProfileStatus =
+  | "verified"
+  | "ambiguous"
+  | "unverified"
+  | "unsupported_in_release"
+  | "offline_unverified";
+
+export type DefaultsCompleteness = "unknown" | "partial" | "complete";
+
+export interface ProfileLookupResponse {
+  status: "verified" | "ambiguous" | "unsupported_in_release" | "offline_unverified";
+  profile: string;
+  target: string;
+  arch_packages: string;
+  default_packages: string[];
+  candidates: ProfileCandidate[];
+  detail: string;
+}
+
 export interface TohDevice {
   brand: string;
   model: string;
@@ -40,6 +65,11 @@ export interface TohDevice {
   comments: string;
   installation_method: string;
   recovery_method: string;
+  asu_profile: string;
+  install_layout: string;
+  reviewed_release: string;
+  profile_status: "verified" | "ambiguous" | "unverified";
+  candidate_profiles: ProfileCandidate[];
   score: number;
   warnings: string[];
 }
@@ -221,6 +251,8 @@ export interface PackageResolveRequest {
   profile: string;
   role: DeviceRole | null;
   profile_default_packages: string[];
+  defaults_completeness?: DefaultsCompleteness;
+  use_batman_adv?: boolean;
   add_packages: string[];
   remove_packages: string[];
   device_flash_mb: number | null;
@@ -231,6 +263,9 @@ export interface PackageResolveResponse {
   openwrt_version: string;
   package_manager: PackageManagerType;
   role: DeviceRole | null;
+  defaults_completeness: DefaultsCompleteness;
+  resolution_source?: "versioned_index" | "builtin_rules_estimate";
+  resolution_note?: string;
   keeping: string[];
   adding: string[];
   auto_dependencies: string[];
@@ -249,7 +284,6 @@ export interface Site {
   timezone: string;
   country_code: string;
   controller_url: string;
-  enrollment_token?: string | null;
   auto_adopt: boolean;
   created_at: string;
 }
@@ -365,7 +399,8 @@ export interface FirmwareBuild {
   requested_packages_json: string[];
   resolved_packages_json: string[];
   conflict_report_json: Record<string, unknown>;
-  uci_defaults_script: string | null;
+  has_uci_defaults?: boolean;
+  uci_defaults_size_bytes?: number | null;
   asu_request_hash: string | null;
   status: "queued" | "building" | "succeeded" | "failed" | string;
   artifacts_json: BuildArtifact[];
@@ -388,13 +423,16 @@ export interface BuilderDraftState {
   engine: BuildEngine;
   target: string;
   profile: string;
+  profileStatus: ProfileStatus;
+  candidateProfiles: ProfileCandidate[];
   deviceLabel: string;
   deviceFlashMb: number | null;
   hardwareWarnings: string[];
   profileDefaultPackages: string[];
+  defaultsCompleteness: DefaultsCompleteness;
   addPackages: string[];
   removePackages: string[];
-  disabledServices: string[];
+  disabledServicesOverride: string[] | null;
   hostname: string;
   timezone: string;
   countryCode: string;
@@ -415,6 +453,7 @@ export interface BuilderDraftState {
   useBatmanAdv: boolean;
   adminUsername: string;
   adminPassword: string;
+  rootPassword: string;
   sshAuthorizedKey: string;
   adoptionEnabled: boolean;
   siteId: string;
@@ -423,6 +462,8 @@ export interface BuilderDraftState {
   autoAdopt: boolean;
   runQemuPreflight: boolean;
   customUciDefaults: string | null;
+  useCustomUciOverride: boolean;
+  customUciSnapshotKey: string | null;
 }
 
 export const DEFAULT_BASE_PACKAGES = [
@@ -445,15 +486,18 @@ export const INITIAL_DRAFT: BuilderDraftState = {
   engine: "asu",
   target: "mediatek/filogic",
   profile: "cudy_wr3000s-v1",
+  profileStatus: "verified",
+  candidateProfiles: [],
   deviceLabel: "Cudy WR3000S v1",
   deviceFlashMb: 128,
   hardwareWarnings: [
     "Hardware revision notice: late-2025 Cudy 3000-series units with F50L1G41LC SPI-NAND flash require OpenWrt >= 24.10.5.",
   ],
-  profileDefaultPackages: [...DEFAULT_BASE_PACKAGES],
+  profileDefaultPackages: [],
+  defaultsCompleteness: "unknown",
   addPackages: [],
   removePackages: [],
-  disabledServices: [],
+  disabledServicesOverride: null,
   hostname: "forge-router-01",
   timezone: "UTC",
   countryCode: "US",
@@ -477,6 +521,7 @@ export const INITIAL_DRAFT: BuilderDraftState = {
   useBatmanAdv: false,
   adminUsername: "root",
   adminPassword: "",
+  rootPassword: "",
   sshAuthorizedKey: "",
   adoptionEnabled: false,
   siteId: "",
@@ -485,4 +530,6 @@ export const INITIAL_DRAFT: BuilderDraftState = {
   autoAdopt: false,
   runQemuPreflight: false,
   customUciDefaults: null,
+  useCustomUciOverride: false,
+  customUciSnapshotKey: null,
 };

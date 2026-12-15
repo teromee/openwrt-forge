@@ -9,6 +9,7 @@ import type {
   HealthStatus,
   PackageResolveRequest,
   PackageResolveResponse,
+  ProfileLookupResponse,
   QemuPreviewStatus,
   QemuRun,
   ReleasesResponse,
@@ -21,14 +22,65 @@ import type {
   UciGenerateResponse,
 } from "../types/forge";
 
+const OPERATOR_API_KEY_STORAGE_KEY = "openwrt_forge_operator_api_key";
+
+export function getOperatorApiKey(): string {
+  try {
+    return window.sessionStorage.getItem(OPERATOR_API_KEY_STORAGE_KEY)?.trim() ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setOperatorApiKey(key: string): void {
+  try {
+    const cleaned = key.trim();
+    if (cleaned) {
+      window.sessionStorage.setItem(OPERATOR_API_KEY_STORAGE_KEY, cleaned);
+    } else {
+      window.sessionStorage.removeItem(OPERATOR_API_KEY_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function appendApiKey(url: string): string {
+  const apiKey = getOperatorApiKey();
+  if (!apiKey) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}api_key=${encodeURIComponent(apiKey)}`;
+}
+
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const apiKey = getOperatorApiKey();
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
     ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(apiKey ? { "X-Forge-API-Key": apiKey } : {}),
+      ...(init?.headers ?? {}),
+    },
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+    let detail = text;
+    try {
+      const parsed = JSON.parse(text) as { detail?: unknown };
+      if (typeof parsed?.detail === "string" && parsed.detail) {
+        detail = parsed.detail;
+      }
+    } catch {
+      // keep raw text
+    }
+    if (res.status === 401) {
+      throw new Error(
+        detail
+          ? `Operator API key required or invalid. Enter it in the sidebar Operator Auth box. (${detail})`
+          : "Operator API key required or invalid. Enter it in the sidebar Operator Auth box."
+      );
+    }
+    throw new Error(detail || `HTTP ${res.status}`);
   }
   if (res.status === 204) {
     return undefined as T;
@@ -63,6 +115,27 @@ export function syncToh(forceFull = false): Promise<TohSyncResult> {
 export function getAsuReleases(forceRefresh = false): Promise<ReleasesResponse> {
   const params = forceRefresh ? "?force_refresh=true" : "";
   return apiJson<ReleasesResponse>(`/api/v1/asu/releases${params}`);
+}
+
+export function resolveAsuProfile(opts: {
+  version: string;
+  target: string;
+  profile?: string;
+  brand?: string;
+  model?: string;
+  revision?: string;
+  forceRefresh?: boolean;
+}): Promise<ProfileLookupResponse> {
+  const params = new URLSearchParams({
+    version: opts.version,
+    target: opts.target,
+  });
+  if (opts.profile) params.set("profile", opts.profile);
+  if (opts.brand) params.set("brand", opts.brand);
+  if (opts.model) params.set("model", opts.model);
+  if (opts.revision) params.set("revision", opts.revision);
+  if (opts.forceRefresh) params.set("force_refresh", "true");
+  return apiJson<ProfileLookupResponse>(`/api/v1/asu/resolve-profile?${params.toString()}`);
 }
 
 export function resolvePackages(
@@ -120,8 +193,9 @@ export function buildUciPayload(draft: BuilderDraftState) {
     },
     admin_username: draft.adminUsername || "root",
     admin_password: draft.adminPassword,
+    root_password: draft.rootPassword || "",
     ssh_authorized_key: draft.sshAuthorizedKey,
-    disabled_services: draft.disabledServices.length ? draft.disabledServices : null,
+    disabled_services: draft.disabledServicesOverride,
   };
 }
 
@@ -284,15 +358,13 @@ export function listFleetEvents(opts?: {
 }
 
 export function getEffectiveAddPackages(draft: BuilderDraftState): string[] {
-  const effectiveAdds = [...draft.addPackages];
-  if (
-    (draft.role === "mesh_node" || draft.role === "mesh_router") &&
-    draft.useBatmanAdv
-  ) {
-    if (!effectiveAdds.includes("kmod-batman-adv")) effectiveAdds.push("kmod-batman-adv");
-    if (!effectiveAdds.includes("batctl-full")) effectiveAdds.push("batctl-full");
-  }
-  return effectiveAdds;
+  return [...draft.addPackages];
+}
+
+export function isBatmanAdvEnabled(draft: BuilderDraftState): boolean {
+  return Boolean(
+    (draft.role === "mesh_node" || draft.role === "mesh_router") && draft.useBatmanAdv
+  );
 }
 
 export function createBuild(
@@ -300,8 +372,9 @@ export function createBuild(
   mode: BuildMode,
   selectedImageTypes: string[] = ["sysupgrade", "squashfs"]
 ): Promise<FirmwareBuild> {
-  const effectiveAdds = getEffectiveAddPackages(draft);
-
+  const hasActiveCustomOverride = Boolean(
+    draft.useCustomUciOverride && draft.customUciDefaults?.trim()
+  );
   return apiJson<FirmwareBuild>("/api/v1/builds", {
     method: "POST",
     body: JSON.stringify({
@@ -312,11 +385,13 @@ export function createBuild(
       builder_mode: mode,
       engine: draft.engine,
       profile_default_packages: draft.profileDefaultPackages,
-      add_packages: effectiveAdds,
+      defaults_completeness: draft.defaultsCompleteness,
+      use_batman_adv: isBatmanAdvEnabled(draft),
+      add_packages: getEffectiveAddPackages(draft),
       remove_packages: draft.removePackages,
       device_flash_mb: draft.deviceFlashMb,
-      uci_config: draft.customUciDefaults ? null : buildUciPayload(draft),
-      custom_uci_defaults: draft.customUciDefaults,
+      uci_config: hasActiveCustomOverride ? null : buildUciPayload(draft),
+      custom_uci_defaults: hasActiveCustomOverride ? draft.customUciDefaults : null,
       selected_image_types: selectedImageTypes,
       run_qemu_preflight: draft.runQemuPreflight,
     }),
@@ -338,12 +413,12 @@ export function deleteBuild(buildId: string): Promise<void> {
 }
 
 export function buildArtifactUrl(buildId: string, filename: string): string {
-  return `/api/v1/builds/${encodeURIComponent(buildId)}/artifacts/${encodeURIComponent(filename)}`;
+  return appendApiKey(`/api/v1/builds/${encodeURIComponent(buildId)}/artifacts/${encodeURIComponent(filename)}`);
 }
 
 export function buildWsUrl(buildId: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}/api/v1/ws/builds/${encodeURIComponent(buildId)}`;
+  return appendApiKey(`${proto}//${window.location.host}/api/v1/ws/builds/${encodeURIComponent(buildId)}`);
 }
 
 export function startQemuVerify(
@@ -386,7 +461,7 @@ export function stopQemuRun(runId: string): Promise<QemuRun> {
 
 export function qemuWsUrl(runId: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}/api/v1/ws/qemu/${encodeURIComponent(runId)}`;
+  return appendApiKey(`${proto}//${window.location.host}/api/v1/ws/qemu/${encodeURIComponent(runId)}`);
 }
 
 export function startQemuPreview(

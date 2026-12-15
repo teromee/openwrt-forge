@@ -8,19 +8,36 @@ uci set system.@system[0].hostname={{ hostname | shquote }}
 uci set system.@system[0].timezone={{ timezone | shquote }}
 uci commit system
 
-{% if admin_password %}
+{% if root_password %}
+printf '%s\n%s\n' {{ root_password | shquote }} {{ root_password | shquote }} | passwd root >/dev/null 2>&1 || true
+{% elif admin_password and (not admin_username or admin_username == 'root') %}
 printf '%s\n%s\n' {{ admin_password | shquote }} {{ admin_password | shquote }} | passwd root >/dev/null 2>&1 || true
+{% endif %}
 {% if admin_username and admin_username != 'root' %}
+if ! grep -q "^{{ admin_username }}:" /etc/group 2>/dev/null; then
+    printf '%s:x:1000:\n' {{ admin_username | shquote }} >> /etc/group
+fi
 if ! grep -q "^{{ admin_username }}:" /etc/passwd 2>/dev/null; then
-    printf '%s:x:0:0:Forge Admin:/root:/bin/ash\n' {{ admin_username | shquote }} >> /etc/passwd
+    printf '%s:x:1000:1000:Forge Admin:/home/%s:/bin/ash\n' {{ admin_username | shquote }} {{ admin_username | shquote }} >> /etc/passwd
     printf '%s:!:0:0:99999:7:::\n' {{ admin_username | shquote }} >> /etc/shadow
 fi
+mkdir -p {{ ('/home/' + admin_username) | shquote }}
+chown 1000:1000 {{ ('/home/' + admin_username) | shquote }} 2>/dev/null || true
+chmod 0750 {{ ('/home/' + admin_username) | shquote }} 2>/dev/null || true
+{% if admin_password %}
 printf '%s\n%s\n' {{ admin_password | shquote }} {{ admin_password | shquote }} | passwd {{ admin_username | shquote }} >/dev/null 2>&1 || true
 uci set rpcd.forge_admin=login
 uci set rpcd.forge_admin.username={{ admin_username | shquote }}
 uci set rpcd.forge_admin.password={{ ('$p$' + admin_username) | shquote }}
-uci add_list rpcd.forge_admin.read='*'
-uci add_list rpcd.forge_admin.write='*'
+uci -q delete rpcd.forge_admin.read || true
+uci -q delete rpcd.forge_admin.write || true
+uci add_list rpcd.forge_admin.read='luci-base'
+uci add_list rpcd.forge_admin.read='luci-mod-status'
+uci add_list rpcd.forge_admin.read='luci-mod-network'
+uci add_list rpcd.forge_admin.read='luci-mod-system'
+uci add_list rpcd.forge_admin.write='luci-base'
+uci add_list rpcd.forge_admin.write='luci-mod-network'
+uci add_list rpcd.forge_admin.write='luci-mod-system'
 uci -q commit rpcd || true
 {% endif %}
 {% endif %}
@@ -44,6 +61,7 @@ uci -q delete network.lan.dns || true
 uci add_list network.lan.dns={{ network.dns | shquote }}
 {% endif %}
 uci set network.wan.proto={{ network.wan_proto | shquote }}
+uci -q delete dhcp.lan.ignore || true
 {% elif role == 'dumb_ap' %}
 {% if network.lan_proto == 'dhcp' %}
 uci set network.lan.proto='dhcp'
@@ -106,12 +124,23 @@ uci commit network
 uci -q commit dhcp || true
 
 # 3. Wireless & Mesh Configuration
-for radio in radio0 radio1; do
+for def_iface in default_radio0 default_radio1 default_radio2; do
+    uci -q delete wireless.${def_iface} || true
+done
+while uci -q delete wireless.@wifi-iface[0] >/dev/null 2>&1; do :; done
+
+for radio in radio0 radio1 radio2; do
     if uci -q get wireless.${radio} >/dev/null 2>&1; then
         uci set wireless.${radio}.country={{ country_code | shquote }}
-        uci set wireless.${radio}.disabled='0'
+        uci set wireless.${radio}.disabled='1'
     fi
 done
+
+{% for radio in configured_radios | default([]) %}
+if uci -q get {{ ('wireless.' + radio) | shquote }} >/dev/null 2>&1; then
+    uci set {{ ('wireless.' + radio + '.disabled') | shquote }}='0'
+fi
+{% endfor %}
 
 {% for ssid in wireless %}
 if uci -q get {{ ('wireless.' + ssid.radio) | shquote }} >/dev/null 2>&1; then

@@ -203,6 +203,13 @@ export function BuildProgressCard({ build, onUpdated }: Props) {
       {/* Downloadable Artifacts */}
       {artifacts.length > 0 && (
         <div className="space-y-1.5 border-t border-slate-800 pt-3">
+          {Boolean(build.conflict_report_json?.image_filter_fallback) && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+              {typeof build.conflict_report_json?.image_filter_fallback_note === "string"
+                ? build.conflict_report_json.image_filter_fallback_note
+                : "Artifact filtering fell back to all returned image types. Verify the exact image type badge below before flashing."}
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs font-semibold text-emerald-300">
               Verified Firmware Artifacts ({artifacts.length})
@@ -253,7 +260,12 @@ export function BuildProgressCard({ build, onUpdated }: Props) {
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-950 px-3 py-2 text-xs"
             >
               <div className="min-w-0">
-                <div className="truncate font-mono text-slate-100">{art.filename}</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="truncate font-mono text-slate-100">{art.filename}</span>
+                  <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-300">
+                    {art.image_type || "unknown"}
+                  </span>
+                </div>
                 <div className="font-mono text-[10px] text-slate-500">
                   SHA-256: {art.sha256} ({Math.round(art.size_bytes / 1024)} KB)
                 </div>
@@ -261,8 +273,11 @@ export function BuildProgressCard({ build, onUpdated }: Props) {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    void copyToClipboard(art.sha256);
+                  onClick={async () => {
+                    const ok = await copyToClipboard(art.sha256);
+                    if (!ok) {
+                      setErrorMsg("Clipboard write blocked by browser. Copy the SHA-256 manually.");
+                    }
                   }}
                   className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-300 hover:bg-slate-700"
                 >

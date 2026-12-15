@@ -2,22 +2,26 @@ import {
   Activity,
   Hammer,
   History,
+  KeyRound,
   Layers,
   Network,
   RotateCcw,
   Server,
   Sliders,
   Wand2,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
   getHealth,
+  getOperatorApiKey,
   getRoles,
   listBuilds,
   listDevices,
   listFleetEvents,
   listSites,
   listTemplates,
+  setOperatorApiKey,
 } from "./api/client";
 import { AdvancedBuilder } from "./components/AdvancedBuilder";
 import { BuildHistory } from "./components/BuildHistory";
@@ -36,6 +40,7 @@ import {
   type RolePreset,
   type Site,
 } from "./types/forge";
+import { sanitizeDraftForStorage } from "./utils/draftState";
 
 type NavTab = "builder" | "builds" | "sites" | "topology";
 
@@ -54,16 +59,33 @@ function loadPersisted(): PersistedState {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<PersistedState>;
       const savedDraft = parsed.draft;
+      const rawDraft = { ...(savedDraft ?? {}) } as Record<string, unknown>;
+      delete rawDraft.disabledServices;
       const migratedAdoptionEnabled =
         typeof savedDraft?.adoptionEnabled === "boolean"
           ? savedDraft.adoptionEnabled
           : Boolean(savedDraft?.siteId || savedDraft?.enrollmentToken);
+      const hasExplicitCompleteness = typeof savedDraft?.defaultsCompleteness === "string";
+      const sanitizedDraft = sanitizeDraftForStorage({
+        ...INITIAL_DRAFT,
+        ...(rawDraft as Partial<BuilderDraftState>),
+        adoptionEnabled: migratedAdoptionEnabled,
+        profileStatus: savedDraft?.profileStatus ?? INITIAL_DRAFT.profileStatus,
+        candidateProfiles: Array.isArray(savedDraft?.candidateProfiles)
+          ? savedDraft.candidateProfiles
+          : [],
+        profileDefaultPackages: hasExplicitCompleteness
+          ? savedDraft?.profileDefaultPackages ?? []
+          : [],
+        defaultsCompleteness: hasExplicitCompleteness
+          ? (savedDraft?.defaultsCompleteness as BuilderDraftState["defaultsCompleteness"])
+          : "unknown",
+        disabledServicesOverride: Array.isArray(savedDraft?.disabledServicesOverride)
+          ? savedDraft.disabledServicesOverride
+          : null,
+      });
       return {
-        draft: {
-          ...INITIAL_DRAFT,
-          ...(savedDraft ?? {}),
-          adoptionEnabled: migratedAdoptionEnabled,
-        },
+        draft: sanitizedDraft,
         wizardStep:
           typeof parsed.wizardStep === "number" && parsed.wizardStep >= 1 && parsed.wizardStep <= 5
             ? parsed.wizardStep
@@ -81,7 +103,7 @@ function loadPersisted(): PersistedState {
     // ignore corrupted localStorage
   }
   return {
-    draft: INITIAL_DRAFT,
+    draft: sanitizeDraftForStorage(INITIAL_DRAFT),
     wizardStep: 1,
     maxUnlockedStep: 1,
     builderMode: "simple",
@@ -96,6 +118,9 @@ export function App() {
   const [wizardStep, setWizardStep] = useState<number>(initial.wizardStep);
   const [maxUnlockedStep, setMaxUnlockedStep] = useState<number>(initial.maxUnlockedStep);
 
+  const [apiKeyInput, setApiKeyInput] = useState<string>(() => getOperatorApiKey());
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [roles, setRoles] = useState<RolePreset[]>([]);
   const [sites, setSites] = useState<Site[]>([]);
@@ -106,7 +131,12 @@ export function App() {
 
   useEffect(() => {
     try {
-      const toSave: PersistedState = { draft, wizardStep, maxUnlockedStep, builderMode };
+      const toSave: PersistedState = {
+        draft: sanitizeDraftForStorage(draft),
+        wizardStep,
+        maxUnlockedStep,
+        builderMode,
+      };
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
     } catch {
       // ignore storage quota errors
@@ -114,13 +144,19 @@ export function App() {
   }, [draft, wizardStep, maxUnlockedStep, builderMode]);
 
   const refreshData = useCallback(() => {
+    setAuthError(null);
+    const onAuthErr = (err: unknown) => {
+      if (err instanceof Error && err.message.toLowerCase().includes("operator api key")) {
+        setAuthError(err.message);
+      }
+    };
     getHealth().then(setHealth).catch(() => setHealth(null));
-    getRoles().then(setRoles).catch(() => {});
-    listSites().then(setSites).catch(() => {});
-    listDevices().then(setDevices).catch(() => {});
-    listTemplates().then(setTemplates).catch(() => {});
-    listFleetEvents({ limit: 40 }).then(setEvents).catch(() => {});
-    listBuilds().then(setBuilds).catch(() => {});
+    getRoles().then(setRoles).catch(onAuthErr);
+    listSites().then(setSites).catch(onAuthErr);
+    listDevices().then(setDevices).catch(onAuthErr);
+    listTemplates().then(setTemplates).catch(onAuthErr);
+    listFleetEvents({ limit: 40 }).then(setEvents).catch(onAuthErr);
+    listBuilds().then(setBuilds).catch(onAuthErr);
   }, []);
 
   useEffect(() => {
@@ -163,6 +199,18 @@ export function App() {
     setWizardStep(1);
     setMaxUnlockedStep(1);
     setBuilderMode("simple");
+  }
+
+  function handleSaveOperatorKey() {
+    setOperatorApiKey(apiKeyInput);
+    setApiKeyInput(getOperatorApiKey());
+    refreshData();
+  }
+
+  function handleClearOperatorKey() {
+    setOperatorApiKey("");
+    setApiKeyInput("");
+    refreshData();
   }
 
   return (
@@ -267,6 +315,43 @@ export function App() {
         </nav>
 
         <div className="mt-auto space-y-3">
+          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs">
+            <div className="flex items-center gap-1.5 font-semibold text-slate-200">
+              <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
+              Operator Auth (Session)
+            </div>
+            <p className="mt-1 text-[10px] leading-relaxed text-slate-400">
+              Stored in <span className="font-mono">sessionStorage</span> only (cleared when tab closes).
+            </p>
+            <input
+              type="password"
+              value={apiKeyInput}
+              onChange={(e) => setApiKeyInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleSaveOperatorKey();
+              }}
+              placeholder="Operator API Key..."
+              aria-label="Operator API Key"
+              className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+            />
+            <div className="mt-2 flex gap-1.5">
+              <button
+                type="button"
+                onClick={handleSaveOperatorKey}
+                className="flex-1 rounded-md bg-indigo-600/80 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-600"
+              >
+                Save / Apply
+              </button>
+              <button
+                type="button"
+                onClick={handleClearOperatorKey}
+                className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+
           <button
             type="button"
             onClick={handleResetWizard}
@@ -348,6 +433,19 @@ export function App() {
         </header>
 
         <main className="mx-auto w-full max-w-7xl flex-1 p-6">
+          {authError && (
+            <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-950/40 px-4 py-3 text-xs text-amber-200">
+              <span>{authError}</span>
+              <button
+                type="button"
+                onClick={() => setAuthError(null)}
+                aria-label="Dismiss auth notice"
+                className="rounded p-1 text-amber-300 hover:bg-amber-900/50"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
           {tab === "builder" && builderMode === "simple" && (
             <SimpleWizard
               draft={draft}

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.enums import BuildEngine, BuildMode, BuildStatus, DeviceRole
 
@@ -88,6 +88,7 @@ class UciGenerateRequest(BaseModel):
     adoption: AdoptionBindingConfig = Field(default_factory=AdoptionBindingConfig)
     admin_username: str = Field(default="root", min_length=1, max_length=32)
     admin_password: str = ""
+    root_password: str = ""
     ssh_authorized_key: str = ""
     disabled_services: list[str] | None = None
 
@@ -100,6 +101,19 @@ class UciGenerateRequest(BaseModel):
                 "admin_username must match POSIX username format ^[a-z_][a-z0-9_-]{0,31}$."
             )
         return cleaned
+
+    @model_validator(mode="after")
+    def _validate_separate_admin_passwords(self) -> UciGenerateRequest:
+        if (
+            self.admin_username != "root"
+            and self.root_password
+            and self.admin_password
+            and self.root_password == self.admin_password
+        ):
+            raise ValueError(
+                "root_password and admin_password must differ when creating a non-root admin user."
+            )
+        return self
 
     @field_validator("ssh_authorized_key")
     @classmethod
@@ -141,6 +155,7 @@ class BuildArtifact(BaseModel):
     image_type: str = "sysupgrade"
     size_bytes: int = 0
     sha256: str = ""
+    sha256_verified: bool = False
 
 
 class FirmwareBuildCreate(BaseModel):
@@ -151,6 +166,8 @@ class FirmwareBuildCreate(BaseModel):
     builder_mode: BuildMode = BuildMode.SIMPLE
     engine: BuildEngine = BuildEngine.ASU
     profile_default_packages: list[str] = Field(default_factory=list)
+    defaults_completeness: Literal["unknown", "partial", "complete"] | None = None
+    use_batman_adv: bool = False
     add_packages: list[str] = Field(default_factory=list)
     remove_packages: list[str] = Field(default_factory=list)
     device_flash_mb: float | None = None
@@ -173,7 +190,8 @@ class FirmwareBuildRead(BaseModel):
     requested_packages_json: list[Any]
     resolved_packages_json: list[Any]
     conflict_report_json: dict[str, Any]
-    uci_defaults_script: str | None
+    has_uci_defaults: bool = False
+    uci_defaults_size_bytes: int | None = None
     asu_request_hash: str | None
     status: BuildStatus | str
     artifacts_json: list[Any]

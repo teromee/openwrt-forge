@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import uuid4
 
 import httpx
 from fastapi import (
@@ -20,8 +21,9 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db.models import FirmwareBuild, QemuRun
 from app.db.session import SessionLocal, get_db
-from app.schemas.enums import QemuRunStatus
+from app.schemas.enums import BuildEngine, QemuRunStatus
 from app.schemas.qemu import QemuRunCreate, QemuRunRead
+from app.security import require_operator_auth, verify_ws_operator_auth
 from app.services.qemu_orchestrator import QemuOrchestrator, qemu_event_hub
 
 router = APIRouter(prefix="/api/v1", tags=["qemu"])
@@ -30,6 +32,8 @@ _preview_prep_state: dict[str, Any] = {
     "active": False,
     "status": "stopped",
     "build_id": None,
+    "qemu_arch": "x86_64",
+    "request_id": None,
     "error": None,
 }
 
@@ -55,6 +59,7 @@ def get_qemu_orchestrator() -> QemuOrchestrator:
     "/builds/{build_id}/qemu-verify",
     response_model=QemuRunRead,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_operator_auth)],
 )
 def start_qemu_verification(
     build_id: str,
@@ -64,6 +69,19 @@ def start_qemu_verification(
 ) -> QemuRun:
     orchestrator = get_qemu_orchestrator()
     req = payload or QemuRunCreate()
+    build = db.get(FirmwareBuild, build_id)
+    if build is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Firmware build '{build_id}' not found.")
+    qemu_target = "armsr/armv8" if req.qemu_arch == "aarch64" else "x86/64"
+    if (
+        build.engine == BuildEngine.LOCAL_IMAGEBUILDER.value
+        and orchestrator.find_cached_shadow_image(build, qemu_target, req.qemu_arch) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Local ImageBuilder build has no cached local image; remote ASU fallback is blocked.",
+        )
+
     try:
         run = orchestrator.create_run_record(db, build_id, req)
     except LookupError as exc:
@@ -73,7 +91,11 @@ def start_qemu_verification(
     return run
 
 
-@router.get("/qemu/runs", response_model=list[QemuRunRead])
+@router.get(
+    "/qemu/runs",
+    response_model=list[QemuRunRead],
+    dependencies=[Depends(require_operator_auth)],
+)
 def list_qemu_runs(
     db: Annotated[Session, Depends(get_db)],
     build_id: str | None = None,
@@ -85,7 +107,11 @@ def list_qemu_runs(
     return list(db.scalars(stmt).all())
 
 
-@router.get("/qemu/runs/{run_id}", response_model=QemuRunRead)
+@router.get(
+    "/qemu/runs/{run_id}",
+    response_model=QemuRunRead,
+    dependencies=[Depends(require_operator_auth)],
+)
 def get_qemu_run(
     run_id: str,
     db: Annotated[Session, Depends(get_db)],
@@ -96,7 +122,10 @@ def get_qemu_run(
     return run
 
 
-@router.get("/qemu/runs/{run_id}/console")
+@router.get(
+    "/qemu/runs/{run_id}/console",
+    dependencies=[Depends(require_operator_auth)],
+)
 def get_qemu_console(
     run_id: str,
     db: Annotated[Session, Depends(get_db)],
@@ -114,7 +143,11 @@ def get_qemu_console(
     return {"run_id": run.id, "status": run.status, "console": console_text}
 
 
-@router.post("/qemu/runs/{run_id}/stop", response_model=QemuRunRead)
+@router.post(
+    "/qemu/runs/{run_id}/stop",
+    response_model=QemuRunRead,
+    dependencies=[Depends(require_operator_auth)],
+)
 async def stop_qemu_run(
     run_id: str,
     db: Annotated[Session, Depends(get_db)],
@@ -124,13 +157,21 @@ async def stop_qemu_run(
     if run is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="QEMU run not found")
 
+    if stop_preview:
+        _preview_prep_state.update(
+            {
+                "active": False,
+                "status": "stopped",
+                "build_id": None,
+                "request_id": None,
+                "error": None,
+            }
+        )
+
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             await client.post(f"{settings.qemu_runner_url.rstrip('/')}/runs/{run_id}/stop")
             if stop_preview:
-                _preview_prep_state.update(
-                    {"active": False, "status": "stopped", "build_id": None, "error": None}
-                )
                 await client.post(f"{settings.qemu_runner_url.rstrip('/')}/preview/stop")
     except httpx.HTTPError:
         pass
@@ -151,7 +192,10 @@ async def stop_qemu_run(
     return run
 
 
-@router.post("/builds/{build_id}/qemu-preview/start")
+@router.post(
+    "/builds/{build_id}/qemu-preview/start",
+    dependencies=[Depends(require_operator_auth)],
+)
 def start_qemu_preview(
     build_id: str,
     background_tasks: BackgroundTasks,
@@ -163,16 +207,35 @@ def start_qemu_preview(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Firmware build not found")
 
     arch = "aarch64" if qemu_arch == "aarch64" else "x86_64"
-    _preview_prep_state.update(
-        {"active": True, "status": "preparing", "build_id": build.id, "error": None}
-    )
+    qemu_target = "armsr/armv8" if arch == "aarch64" else "x86/64"
     orchestrator = get_qemu_orchestrator()
+    if (
+        build.engine == BuildEngine.LOCAL_IMAGEBUILDER.value
+        and orchestrator.find_cached_shadow_image(build, qemu_target, arch) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Local ImageBuilder build has no cached local image; remote ASU fallback is blocked.",
+        )
+
+    req_id = uuid4().hex
+    _preview_prep_state.update(
+        {
+            "active": True,
+            "status": "preparing",
+            "build_id": build.id,
+            "qemu_arch": arch,
+            "request_id": req_id,
+            "error": None,
+        }
+    )
     background_tasks.add_task(
         orchestrator.prepare_and_start_preview,
         build.id,
         arch,
         SessionLocal,
         _preview_prep_state,
+        request_id=req_id,
     )
     return {
         "running": True,
@@ -188,7 +251,10 @@ def start_qemu_preview(
     }
 
 
-@router.get("/qemu/preview/status")
+@router.get(
+    "/qemu/preview/status",
+    dependencies=[Depends(require_operator_auth)],
+)
 async def get_qemu_preview_status() -> dict[str, Any]:
     if _preview_prep_state.get("active"):
         st = str(_preview_prep_state.get("status", "preparing"))
@@ -198,7 +264,7 @@ async def get_qemu_preview_status() -> dict[str, Any]:
             "stage": st,
             "progress_pct": 20 if st == "building_test_image" else 10,
             "build_id": _preview_prep_state.get("build_id"),
-            "qemu_arch": "x86_64",
+            "qemu_arch": _preview_prep_state.get("qemu_arch", "x86_64"),
             "webui_url": settings.qemu_webui_url,
             "boot_duration_sec": None,
             "error": _preview_prep_state.get("error"),
@@ -224,10 +290,19 @@ async def get_qemu_preview_status() -> dict[str, Any]:
         }
 
 
-@router.post("/qemu/preview/stop")
+@router.post(
+    "/qemu/preview/stop",
+    dependencies=[Depends(require_operator_auth)],
+)
 async def stop_qemu_preview() -> dict[str, Any]:
     _preview_prep_state.update(
-        {"active": False, "status": "stopped", "build_id": None, "error": None}
+        {
+            "active": False,
+            "status": "stopped",
+            "build_id": None,
+            "request_id": None,
+            "error": None,
+        }
     )
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -245,6 +320,8 @@ async def stop_qemu_preview() -> dict[str, Any]:
 
 @router.websocket("/ws/qemu/{run_id}")
 async def ws_qemu_console(websocket: WebSocket, run_id: str) -> None:
+    if not await verify_ws_operator_auth(websocket):
+        return
     await websocket.accept()
     queue = qemu_event_hub.subscribe(run_id)
     try:

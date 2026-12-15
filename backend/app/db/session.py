@@ -8,10 +8,12 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.config import settings
 from app.db.base import Base
 
+SQLITE_BUSY_TIMEOUT_MS = 15000
+
 
 def create_db_engine(database_url: str) -> Engine:
     connect_args = (
-        {"check_same_thread": False, "timeout": 15}
+        {"check_same_thread": False, "timeout": SQLITE_BUSY_TIMEOUT_MS / 1000}
         if database_url.startswith("sqlite")
         else {}
     )
@@ -23,7 +25,7 @@ def create_db_engine(database_url: str) -> Engine:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA journal_mode=WAL;")
             cursor.execute("PRAGMA synchronous=NORMAL;")
-            cursor.execute("PRAGMA busy_timeout=5000;")
+            cursor.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
             cursor.execute("PRAGMA foreign_keys=ON;")
             cursor.close()
 

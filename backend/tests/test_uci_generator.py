@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -68,6 +69,7 @@ def test_generate_uci_for_all_5_roles_fits_asu_limit(role: DeviceRole) -> None:
     res = svc.generate(req)
     assert res.fits_asu_limit is True
     assert res.size_bytes < 20480
+    subprocess.run(["sh", "-n"], input=res.script, text=True, check=True)
     assert "#!/bin/sh" in res.script
     assert "/usr/bin/forge-agent" in res.script
     assert "/etc/init.d/forge-agent enable" in res.script
@@ -120,5 +122,29 @@ def test_uci_request_rejects_shell_injection_vectors_and_escapes_json() -> None:
         )
     )
     assert res.fits_asu_limit is True
-    assert "printf '%s:x:0:0:Forge Admin:/root:/bin/ash\\n' forgeadmin >> /etc/passwd" in res.script
+    assert "printf '%s:x:1000:\\n' forgeadmin >> /etc/group" in res.script
+    assert "printf '%s:x:1000:1000:Forge Admin:/home/%s:/bin/ash\\n' forgeadmin forgeadmin >> /etc/passwd" in res.script
+    assert "uci add_list rpcd.forge_admin.read='luci-base'" in res.script
+    assert "uci add_list rpcd.forge_admin.write='luci-mod-system'" in res.script
+    assert "rpcd.forge_admin.read='*'" not in res.script
+    assert "rpcd.forge_admin.write='*'" not in res.script
     assert "json_esc()" in res.script
+
+    default_res = svc.generate(
+        UciGenerateRequest(
+            role=DeviceRole.ROUTER,
+            admin_username="root",
+            admin_password="RootOnlyPassword123!",
+        )
+    )
+    assert "passwd root" in default_res.script
+    assert "/etc/passwd" not in default_res.script
+    assert "rpcd.forge_admin" not in default_res.script
+
+    with pytest.raises(ValueError, match="root_password and admin_password must differ"):
+        UciGenerateRequest(
+            admin_username="opsadmin",
+            admin_password="SharedPassword123!",
+            root_password="SharedPassword123!",
+        )
+

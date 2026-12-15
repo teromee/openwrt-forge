@@ -240,6 +240,14 @@ export function BuildHistory({ builds, onRefresh }: Props) {
                 </div>
               )}
 
+              {Boolean(rep.image_filter_fallback) && (
+                <div className="mt-3 rounded border border-amber-500/40 bg-amber-950/30 p-2.5 text-xs text-amber-200">
+                  {typeof rep.image_filter_fallback_note === "string"
+                    ? rep.image_filter_fallback_note
+                    : "Artifact filtering fell back to all returned image types. Verify the exact image type badge below before flashing."}
+                </div>
+              )}
+
               {b.artifacts_json.length > 0 && (
                 <div className="mt-3 space-y-1.5">
                   {b.artifacts_json.map((art) => (
@@ -248,7 +256,12 @@ export function BuildHistory({ builds, onRefresh }: Props) {
                       className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-950/70 px-3 py-2 text-xs"
                     >
                       <div className="min-w-0">
-                        <div className="truncate font-mono text-slate-200">{art.filename}</div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate font-mono text-slate-200">{art.filename}</span>
+                          <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-300">
+                            {art.image_type || "unknown"}
+                          </span>
+                        </div>
                         <div className="font-mono text-[10px] text-slate-500">
                           SHA-256: {art.sha256} ({Math.round(art.size_bytes / 1024)} KB)
                         </div>
@@ -256,8 +269,11 @@ export function BuildHistory({ builds, onRefresh }: Props) {
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => {
-                            void copyToClipboard(art.sha256);
+                          onClick={async () => {
+                            const ok = await copyToClipboard(art.sha256);
+                            if (!ok) {
+                              setActionError("Clipboard write blocked by browser. Copy the SHA-256 manually.");
+                            }
                           }}
                           className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-300 hover:bg-slate-700"
                         >
@@ -283,14 +299,13 @@ export function BuildHistory({ builds, onRefresh }: Props) {
                       {b.resolved_packages_json.join(" ") || "(defaults)"}
                     </code>
                   </div>
-                  {b.uci_defaults_script && (
-                    <div>
-                      <div className="mb-1 font-semibold text-slate-300">
-                        Generated `/etc/uci-defaults/99-forge-bootstrap`
-                      </div>
-                      <pre className="max-h-64 overflow-auto rounded bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
-                        {b.uci_defaults_script}
-                      </pre>
+                  {b.has_uci_defaults && (
+                    <div className="rounded bg-slate-950 px-3 py-2 text-[11px] text-slate-300">
+                      First-boot `/etc/uci-defaults/99-forge-bootstrap` embedded (
+                      <span className="font-mono text-emerald-300">
+                        {b.uci_defaults_size_bytes ?? "?"} UTF-8 bytes
+                      </span>
+                      ; contents redacted from API responses because script may embed passwords/PSK/tokens).
                     </div>
                   )}
                 </div>

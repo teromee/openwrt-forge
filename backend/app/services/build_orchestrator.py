@@ -15,6 +15,7 @@ from app.db.models import FirmwareBuild
 from app.schemas.builder import PackageResolveRequest
 from app.schemas.builds import BuildArtifact, FirmwareBuildCreate
 from app.schemas.enums import BuildEngine, BuildStatus
+from app.services.asu_client import AsuMetadataService, _validate_path_segment, parse_full_target
 from app.services.conflict_resolver import ConflictResolver
 from app.services.uci_generator import UciGeneratorService
 
@@ -27,6 +28,7 @@ ROLE_FILENAME_PREFIX: dict[str, str] = {
 }
 
 _MULTI_EXTS = (".img.gz", ".tar.gz", ".tar.zst", ".squashfs.bin")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _extract_extension(filename: str) -> str:
@@ -93,6 +95,10 @@ class HardConflictError(ValueError):
         self.conflict_report = conflict_report
 
 
+class UnsupportedEngineError(NotImplementedError):
+    """Raised when an unsupported build engine such as local_imagebuilder is requested."""
+
+
 class BuildEventHub:
     """In-memory pub/sub hub streaming live firmware build events over WebSockets."""
 
@@ -140,6 +146,7 @@ class BuildOrchestrator:
         event_hub: BuildEventHub | None = None,
         poll_interval_sec: float = 2.0,
         max_polls: int = 180,
+        asu_metadata: AsuMetadataService | None = None,
     ) -> None:
         self.builds_dir = builds_dir
         self.asu_base_url = asu_base_url.rstrip("/")
@@ -148,20 +155,68 @@ class BuildOrchestrator:
         self.event_hub = event_hub or build_event_hub
         self.poll_interval_sec = poll_interval_sec
         self.max_polls = max_polls
+        self.asu_metadata = asu_metadata
 
     def create_build_record(self, db: Session, payload: FirmwareBuildCreate) -> FirmwareBuild:
+        if payload.engine == BuildEngine.LOCAL_IMAGEBUILDER:
+            raise UnsupportedEngineError(
+                "Local Docker ImageBuilder execution is not yet implemented; "
+                "remote ASU fallback is disabled for local builds."
+            )
+
+        target_name, subtarget_name = parse_full_target(payload.target)
+        safe_profile = _validate_path_segment("profile", payload.profile)
+        safe_ver = _validate_path_segment("version", payload.openwrt_version)
+
+        defaults = list(payload.profile_default_packages)
+        defaults_completeness = payload.defaults_completeness
+        cached_arch_packages = ""
+        if self.asu_metadata is not None:
+            cached_profiles = self.asu_metadata.get_cached_target_profiles(
+                safe_ver, target_name, subtarget_name
+            )
+            if cached_profiles is not None:
+                cached_arch_packages = str(cached_profiles.get("arch_packages", "") or "")
+                summary = self.asu_metadata.extract_profile_summary(cached_profiles, safe_profile)
+                if summary is None:
+                    raise ValueError(
+                        f"Profile '{safe_profile}' is not published for OpenWrt {safe_ver} "
+                        f"({target_name}/{subtarget_name})."
+                    )
+                if defaults_completeness != "complete" and summary.get("default_packages"):
+                    defaults = list(summary["default_packages"])
+                    defaults_completeness = "complete"
+
+        pkg_index = (
+            self.asu_metadata.get_cached_package_index(safe_ver, cached_arch_packages)
+            if self.asu_metadata is not None and cached_arch_packages
+            else None
+        )
+
+        use_batman_adv = bool(
+            payload.use_batman_adv
+            or (
+                payload.uci_config is not None
+                and payload.uci_config.mesh is not None
+                and payload.uci_config.mesh.use_batman_adv
+            )
+        )
+
         resolution = self.resolver.resolve(
             PackageResolveRequest(
-                openwrt_version=payload.openwrt_version,
-                target=payload.target,
-                profile=payload.profile,
+                openwrt_version=safe_ver,
+                target=f"{target_name}/{subtarget_name}",
+                profile=safe_profile,
                 role=payload.role,
-                profile_default_packages=payload.profile_default_packages,
+                profile_default_packages=defaults,
+                defaults_completeness=defaults_completeness,
+                use_batman_adv=use_batman_adv,
                 add_packages=payload.add_packages,
                 remove_packages=payload.remove_packages,
                 device_flash_mb=payload.device_flash_mb,
                 diff_packages=True,
-            )
+            ),
+            pkg_index=pkg_index,
         )
 
         report = resolution.model_dump(mode="json")
@@ -181,26 +236,34 @@ class BuildOrchestrator:
             generated = self.uci_generator.generate(payload.uci_config)
             uci_script = generated.script
             adoption_enabled = bool(payload.uci_config.adoption.is_enabled)
-            report["uci_size_bytes"] = generated.size_bytes
-            report["uci_fits_asu_limit"] = generated.fits_asu_limit
             if generated.warnings:
                 report["uci_warnings"] = generated.warnings
         else:
             adoption_enabled = False
 
+        uci_size_bytes = len(uci_script.encode("utf-8")) if uci_script is not None else 0
+        uci_fits_asu = uci_size_bytes <= self.uci_generator.max_asu_bytes
+        if uci_script is not None:
+            report["uci_size_bytes"] = uci_size_bytes
+            report["uci_fits_asu_limit"] = uci_fits_asu
+        if (
+            payload.engine == BuildEngine.ASU
+            and uci_script is not None
+            and not uci_fits_asu
+        ):
+            raise ValueError(
+                f"First-boot UCI defaults script is {uci_size_bytes} UTF-8 bytes, "
+                f"exceeding the OpenWrt ASU {self.uci_generator.max_asu_bytes}-byte limit."
+            )
+
         initial_status = BuildStatus.QUEUED.value
         report["adoption_enabled"] = adoption_enabled
         report["selected_image_types"] = list(payload.selected_image_types)
-        if payload.engine == BuildEngine.LOCAL_IMAGEBUILDER:
-            report["engine_note"] = (
-                "Local Docker ImageBuilder execution is scheduled for Phase 5; "
-                "switch engine to 'asu' for immediate remote builds."
-            )
 
         build = FirmwareBuild(
-            target=payload.target.strip(),
-            profile=payload.profile.strip(),
-            openwrt_version=payload.openwrt_version.strip(),
+            target=f"{target_name}/{subtarget_name}",
+            profile=safe_profile,
+            openwrt_version=safe_ver,
             role=payload.role.value if payload.role else "custom",
             builder_mode=payload.builder_mode.value,
             engine=payload.engine.value,
@@ -228,6 +291,7 @@ class BuildOrchestrator:
         request_hash: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
         build_error: str | None = None,
+        extra_report: dict[str, Any] | None = None,
     ) -> None:
         with session_factory() as db:
             build = db.get(FirmwareBuild, build_id)
@@ -247,6 +311,8 @@ class BuildOrchestrator:
             report["build_logs"] = logs[-50:]
             if build_error is not None:
                 report["build_error"] = build_error
+            if extra_report:
+                report.update(extra_report)
             build.conflict_report_json = report
             db.commit()
 
@@ -374,15 +440,20 @@ class BuildOrchestrator:
             # Safety fallback if a board doesn't label images with selected keywords
             if not filtered_images and images:
                 filtered_images = list(images)
+                fallback_note = (
+                    f"No image names matched {selected_types}; fell back to all "
+                    f"{len(images)} returned ASU image(s). Verify exact image type before flashing."
+                )
                 self._record_progress(
                     session_factory,
                     build_id,
                     stage="downloading",
                     progress_pct=70,
-                    message=(
-                        f"Note: no image names matched {selected_types}; "
-                        f"downloading all {len(images)} ASU artifact(s)."
-                    ),
+                    message=fallback_note,
+                    extra_report={
+                        "image_filter_fallback": True,
+                        "image_filter_fallback_note": fallback_note,
+                    },
                 )
             total_imgs = max(1, len(filtered_images))
 
@@ -391,6 +462,11 @@ class BuildOrchestrator:
                 if not orig_filename:
                     continue
                 expected_sha = str(img.get("sha256", "")).lower().strip()
+                if not _SHA256_HEX_RE.match(expected_sha):
+                    raise ValueError(
+                        f"ASU metadata missing valid 64-hex SHA-256 digest for {orig_filename}; "
+                        "refusing to mark artifact verified."
+                    )
                 img_type = str(img.get("type", "sysupgrade"))
                 download_url = (
                     f"{self.asu_base_url}/store/{bin_dir}/{orig_filename}"
@@ -433,7 +509,7 @@ class BuildOrchestrator:
                 content = art_resp.content
 
                 actual_sha = hashlib.sha256(content).hexdigest().lower()
-                if expected_sha and actual_sha != expected_sha:
+                if actual_sha != expected_sha:
                     raise ValueError(
                         f"SHA-256 mismatch for {orig_filename}: expected {expected_sha}, got {actual_sha}"
                     )
@@ -448,6 +524,7 @@ class BuildOrchestrator:
                         image_type=img_type,
                         size_bytes=len(content),
                         sha256=actual_sha,
+                        sha256_verified=True,
                     )
                 )
 

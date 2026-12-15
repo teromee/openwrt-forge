@@ -29,7 +29,6 @@ class SiteRead(BaseModel):
     timezone: str
     country_code: str
     controller_url: str
-    enrollment_token: str | None = None
     auto_adopt: bool
     created_at: datetime
 
