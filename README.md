@@ -1,4 +1,4 @@
-# OpenWrt Forge & Fleet Controller
+# OpenWrt Forge & Fleet Controller v0.001 alpha
 
 [![OpenWrt 25.12 & 24.10](https://img.shields.io/badge/OpenWrt-25.12%20(apk)%20%7C%2024.10%20(opkg)-00B5E2?logo=openwrt&logoColor=white)](https://openwrt.org/)
 [![Backend](https://img.shields.io/badge/FastAPI-Python%203.12-009688?logo=fastapi&logoColor=white)](./backend)
