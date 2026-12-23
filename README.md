@@ -1,11 +1,11 @@
-# OpenWrt Forge & Fleet Controller
+# OpenWrt Forge & Fleet Controller v0.001 alpha
 
 [![OpenWrt 25.12 & 24.10](https://img.shields.io/badge/OpenWrt-25.12%20(apk)%20%7C%2024.10%20(opkg)-00B5E2?logo=openwrt&logoColor=white)](https://openwrt.org/)
 [![Backend](https://img.shields.io/badge/FastAPI-Python%203.12-009688?logo=fastapi&logoColor=white)](./backend)
 [![Frontend](https://img.shields.io/badge/React%2019-Vite%20%2B%20Tailwind%20v4-61DAFB?logo=react&logoColor=black)](./frontend)
 [![Verification](https://img.shields.io/badge/Pre--Flight-Docker%20QEMU%20%2B%20Live%20LuCI-7C3AED)](./docker/qemu-runner)
 [![MCP Server](https://img.shields.io/badge/FastMCP-16%20Tools%20%7C%205%20Resources-4F46E5)](./mcp-server)
-[![Tests](https://img.shields.io/badge/pytest-48%20passing-10B981)](./backend/tests)
+[![Tests](https://img.shields.io/badge/pytest-83%20passing-10B981)](./backend/tests)
 
 **OpenWrt Forge & Fleet Controller** is a self-hosted Docker Compose platform that turns off-the-shelf OpenWrt routers, access points, and mesh nodes into UniFi-style managed network infrastructure.
 

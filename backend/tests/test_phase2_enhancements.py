@@ -44,6 +44,10 @@ def test_toh_parses_live_dict_columns_and_loads_seed_fallback(tmp_path: Path) ->
     assert parsed[0].brand == "GL.iNet"
     assert parsed[0].flash_mb == 256.0
     assert parsed[0].ram_mb == 512.0
+    # Live rows without a reviewed profile field are not slugified into a fake id.
+    assert parsed[0].asu_profile == ""
+    assert parsed[0].profile_status == "unverified"
+    assert parsed[0].candidate_profiles == []
 
 
 @pytest.mark.asyncio

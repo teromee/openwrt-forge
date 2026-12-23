@@ -210,12 +210,23 @@ class ConflictResolver:
         for pkg in user_adds:
             if pkg in user_remove_set:
                 contradicted_pkgs.add(pkg)
+                is_batman = pkg in ("kmod-batman-adv", "batctl-full")
+                reason = (
+                    f"Package '{pkg}' was requested in both additions and removals. "
+                    "Disable BATMAN-adv or retain its packages."
+                    if is_batman
+                    else f"Package '{pkg}' was requested in both additions and removals."
+                )
                 hard_conflicts.append(
                     HardConflict(
                         package_a=pkg,
                         package_b=f"-{pkg}",
-                        reason=f"Package '{pkg}' was requested in both additions and removals.",
-                        options=[f"Keep {pkg}", f"Remove {pkg}"],
+                        reason=reason,
+                        options=(
+                            ["Disable BATMAN-adv", f"Retain {pkg}"]
+                            if is_batman
+                            else [f"Keep {pkg}", f"Remove {pkg}"]
+                        ),
                     )
                 )
 

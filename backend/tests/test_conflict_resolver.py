@@ -364,3 +364,24 @@ async def test_api_and_mcp_resolve_with_absent_partial_and_complete_defaults(
         assert mcp_hydrated["can_build"] is False
         assert mcp_hydrated["defaults_completeness"] == "complete"
         assert "kmod-mt7915e" in mcp_hydrated["keeping"]
+
+
+def test_explicit_add_and_remove_of_same_package_is_a_hard_conflict() -> None:
+    """Mesh BATMAN-adv packages requested alongside explicit -batctl-full must not build."""
+    resolver = ConflictResolver()
+    res = resolver.resolve(
+        PackageResolveRequest(
+            openwrt_version="25.12.0",
+            role=DeviceRole.MESH_NODE,
+            profile_default_packages=["base-files", "wpad-basic-mbedtls"],
+            add_packages=["kmod-batman-adv", "batctl-full"],
+            remove_packages=["-batctl-full"],
+            device_flash_mb=128,
+        )
+    )
+
+    assert res.can_build is False
+    assert any("batctl-full" in conflict.reason for conflict in res.hard_conflicts)
+    assert any("BATMAN-adv" in conflict.reason for conflict in res.hard_conflicts)
+    _assert_disjoint_final(res.final_asu_packages)
+
