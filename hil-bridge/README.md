@@ -23,7 +23,7 @@ Host-native FastAPI daemon (`:8003`) that connects the Dockerized OpenWrt Forge 
 ## Safety First (Hardware Checklist)
 
 1. **3.3V TTL Only — NEVER connect VCC**: Connect only **TX -> RX**, **RX -> TX**, and **GND -> GND** (match your board's logic voltage—most OpenWrt boards are 3.3V, some older/specialized SoCs use 1.8V). Leave `VCC` disconnected.
-2. **Unbrickable RAM-Only Mode**: Automated HIL verification enforces **`boot_mode = initramfs_ram_only`**. Flash/bootloader write commands (`mtd`, `ubiformat`, `sysupgrade`, `firstboot`, `nand write/erase`, `sf write/erase`, `mmc write/erase`, `saveenv`, CFE `flash -`, RedBoot `fis write/erase`, `dd of=/dev/...`) are blocked across the UI, backend API, `hil-bridge`, and MCP server.
+2. **RAM-Only Testing with Flash-Write Safeguards**: Automated HIL verification enforces **`boot_mode = initramfs_ram_only`**. Flash/bootloader write commands (`mtd`, `ubiformat`, `sysupgrade`, `firstboot`, `nand write/erase`, `sf write/erase`, `mmc write/erase`, `saveenv`, CFE `flash -`, RedBoot `fis write/erase`, `dd of=/dev/...`) are blocked across the UI, backend API, `hil-bridge`, and MCP server.
 3. **Ethernet TFTP Host IP**: Set a static IP on the host Ethernet NIC connected to a LAN port of the target hardware (e.g. `192.168.1.88/24`) and allow inbound UDP port `69` in your host firewall.
 4. **Automatic Storage Detection**: Read-only storage checks inspect both `/proc/mtd` (SPI-NAND, SPI-NOR, raw NAND — including late-2025 `F50L1G41LC` SPI-NAND detection) and `/proc/partitions` (eMMC/SD/NVMe on SBCs and Rockchip/x86 targets).
 
