@@ -19,9 +19,14 @@ MCP_HOST = os.environ.get("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.environ.get("MCP_PORT", "8002"))
 
 _DANGEROUS_FLASH_RE = re.compile(
-    r"(\b(nand|sf|mtd)\s+(erase|write|unlock)\b"
-    r"|\b(sysupgrade|firstboot|jffs2reset|ubiformat|fw_setenv)\b"
+    r"((?:^|[;&|(`]\s*)(?:/[\w/.-]*/)?mtd(?:\s|$)"
+    r"|\b(nand|sf|mmc)\s+(erase|write|scrub|unlock)\b"
+    r"|\bflash\s+-|\bfis\s+(write|create|init|erase|delete)\b"
+    r"|\bmtd\s+(?:-[a-zA-Z]|erase|write|unlock|fixtrx|fixseama|jffs2write)\b"
+    r"|\b(sysupgrade|firstboot|jffs2reset|ubiformat|ubiupdatevol|flashcp|nandwrite|flash_erase|saveenv|fw_setenv|env\s+save)\b"
     r"|\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(?:\s|$)"
+    r"|\bdd\b.*\bof\s*=\s*/dev/"
+    r"|>\s*/dev/"
     r"|/dev/(mtd|ubi|mmcblk|sd[a-z]))",
     re.IGNORECASE,
 )
@@ -316,11 +321,12 @@ async def run_qemu_verification(
 
 @mcp.tool()
 async def hil_list_benches() -> dict[str, Any]:
-    """List registered physical MediaTek Filogic UART/TFTP HIL test benches (Phase 3B)."""
+    """List registered SoC-agnostic physical UART/TFTP HIL test benches and host bridge status."""
+    benches = await _api_request("GET", "/api/v1/hil/benches")
+    bridge = await _api_request("GET", "/api/v1/hil/bridge/status")
     return {
-        "status": "hardware_pending",
-        "benches": [],
-        "note": "Phase 3B physical UART/TFTP HIL bridge is awaiting USB-to-TTL hardware attachment.",
+        "bridge": bridge,
+        "benches": benches,
     }
 
 
@@ -330,23 +336,34 @@ async def hil_run_hardware_verification(
     bench_id: str,
     boot_mode: str = "initramfs_ram_only",
     run_wifi_checks: bool = True,
-    run_adoption_check: bool = True,
+    run_adoption_check: bool | None = None,
+    wait: bool = False,
 ) -> dict[str, Any]:
-    """Run Tier 2 RAM-only UART/TFTP verification on a physical MediaTek Filogic HIL bench (Phase 3B)."""
+    """Run Tier 2 RAM-only UART/TFTP verification (9-point suite) on any physical OpenWrt HIL bench (U-Boot/CFE/RedBoot/custom)."""
     if boot_mode != "initramfs_ram_only":
         return {
             "status": "blocked",
             "reason": "Flash writes are disabled by default; use boot_mode='initramfs_ram_only'.",
         }
-    return {
-        "status": "hardware_pending",
-        "build_id": build_id,
+    body: dict[str, Any] = {
         "bench_id": bench_id,
-        "boot_mode": boot_mode,
+        "boot_mode": "initramfs_ram_only",
         "run_wifi_checks": run_wifi_checks,
-        "run_adoption_check": run_adoption_check,
-        "note": "No physical hil-bridge is connected yet (Phase 3B on hold until 3.3V USB-TTL adapter arrives).",
     }
+    if run_adoption_check is not None:
+        body["run_adoption_check"] = run_adoption_check
+
+    run = await _api_request("POST", f"/api/v1/builds/{_q(build_id)}/hil-verify", json_body=body)
+    if not wait:
+        return run
+
+    run_id = run["id"]
+    for _ in range(150):
+        current = await _api_request("GET", f"/api/v1/hil/runs/{_q(run_id)}")
+        if current.get("status") in ("passed", "failed", "timed_out", "stopped"):
+            return current
+        await asyncio.sleep(2.0)
+    return await _api_request("GET", f"/api/v1/hil/runs/{_q(run_id)}")
 
 
 @mcp.tool()
@@ -359,16 +376,15 @@ async def hil_send_uart_command(
     if _DANGEROUS_FLASH_RE.search(command):
         return {
             "status": "blocked",
+            "blocked": True,
             "bench_id": bench_id,
             "reason": "Safety guardrail blocked destructive flash/erase command over UART.",
         }
-    return {
-        "status": "hardware_pending",
-        "bench_id": bench_id,
-        "command": command,
-        "timeout_sec": timeout_sec,
-        "note": "No active HIL UART session connected (Phase 3B hardware pending).",
-    }
+    return await _api_request(
+        "POST",
+        f"/api/v1/hil/benches/{_q(bench_id)}/uart-command",
+        json_body={"command": command, "timeout_sec": timeout_sec},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -462,15 +478,9 @@ async def resource_qemu_console(run_id: str) -> str:
 
 @mcp.resource("openwrt://hil/{run_id}/uart")
 async def resource_hil_uart(run_id: str) -> str:
-    """Captured UART transcript for a physical HIL verification run (Phase 3B)."""
-    return json.dumps(
-        {
-            "run_id": run_id,
-            "status": "hardware_pending",
-            "note": "No HIL UART logs recorded yet (Phase 3B hardware pending).",
-        },
-        indent=2,
-    )
+    """Captured UART transcript for a physical HIL verification run."""
+    data = await _api_request("GET", f"/api/v1/hil/runs/{_q(run_id)}/uart")
+    return str(data.get("uart", ""))
 
 
 @mcp.resource("openwrt://fleet/topology")

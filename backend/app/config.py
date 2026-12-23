@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     openwrt_downloads_url: str = "https://downloads.openwrt.org"
     cache_ttl_seconds: int = 86400
     hil_bridge_url: str = "http://host.docker.internal:8003"
+    hil_bridge_token: str = ""
+    hil_image_callback_url: str = "http://127.0.0.1:8000"
     qemu_runner_url: str = "http://qemu-runner:8001"
     qemu_webui_url: str = "http://localhost:8085"
     qemu_boot_timeout_sec: int = 180

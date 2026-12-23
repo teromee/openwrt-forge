@@ -170,7 +170,7 @@ class HilBench(Base):
     hardware_target: Mapped[str] = mapped_column(String(128), nullable=False)
     hardware_profile: Mapped[str] = mapped_column(String(128), nullable=False)
     board_model: Mapped[str] = mapped_column(String(128), nullable=False)
-    serial_port: Mapped[str] = mapped_column(String(64), nullable=False)
+    serial_port: Mapped[str] = mapped_column(String(256), nullable=False)
     baud_rate: Mapped[int] = mapped_column(Integer, default=115200, nullable=False)
     tftp_bind_ip: Mapped[str] = mapped_column(String(64), default="192.168.1.88", nullable=False)
     uboot_load_addr: Mapped[str] = mapped_column(String(32), default="0x46000000", nullable=False)

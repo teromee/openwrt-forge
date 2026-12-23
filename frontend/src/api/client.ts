@@ -9,6 +9,12 @@ import type {
   FirmwareBuild,
   FleetTopology,
   HealthStatus,
+  HilBench,
+  HilBenchCreate,
+  HilBridgeStatus,
+  HilRun,
+  HilSocPreset,
+  HilUartCommandResponse,
   PackageResolveRequest,
   PackageResolveResponse,
   ProfileLookupResponse,
@@ -516,4 +522,96 @@ export function importLocalTohDb(payload?: unknown): Promise<AppSettings> {
     method: "POST",
     body: JSON.stringify(payload !== undefined ? { payload } : {}),
   });
+}
+
+export function listHilPresets(): Promise<HilSocPreset[]> {
+  return apiJson<HilSocPreset[]>("/api/v1/hil/presets");
+}
+
+export function getHilBridgeStatus(): Promise<HilBridgeStatus> {
+  return apiJson<HilBridgeStatus>("/api/v1/hil/bridge/status");
+}
+
+export function listHilBenches(): Promise<HilBench[]> {
+  return apiJson<HilBench[]>("/api/v1/hil/benches");
+}
+
+export function createHilBench(payload: HilBenchCreate): Promise<HilBench> {
+  return apiJson<HilBench>("/api/v1/hil/benches", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteHilBench(benchId: string): Promise<void> {
+  return apiJson<void>(`/api/v1/hil/benches/${encodeURIComponent(benchId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function startHilVerify(
+  buildId: string,
+  payload: {
+    bench_id: string;
+    boot_mode?: "initramfs_ram_only";
+    run_wifi_checks?: boolean;
+    run_adoption_check?: boolean;
+  }
+): Promise<HilRun> {
+  return apiJson<HilRun>(`/api/v1/builds/${encodeURIComponent(buildId)}/hil-verify`, {
+    method: "POST",
+    body: JSON.stringify({
+      boot_mode: "initramfs_ram_only",
+      run_wifi_checks: true,
+      ...payload,
+    }),
+  });
+}
+
+export function listHilRuns(opts?: {
+  build_id?: string;
+  bench_id?: string;
+  limit?: number;
+}): Promise<HilRun[]> {
+  const params = new URLSearchParams();
+  if (opts?.build_id) params.set("build_id", opts.build_id);
+  if (opts?.bench_id) params.set("bench_id", opts.bench_id);
+  if (opts?.limit) params.set("limit", String(opts.limit));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return apiJson<HilRun[]>(`/api/v1/hil/runs${qs}`);
+}
+
+export function getHilRun(runId: string): Promise<HilRun> {
+  return apiJson<HilRun>(`/api/v1/hil/runs/${encodeURIComponent(runId)}`);
+}
+
+export function getHilUartLog(
+  runId: string
+): Promise<{ run_id: string; status: string; uart: string }> {
+  return apiJson(`/api/v1/hil/runs/${encodeURIComponent(runId)}/uart`);
+}
+
+export function stopHilRun(runId: string): Promise<HilRun> {
+  return apiJson<HilRun>(`/api/v1/hil/runs/${encodeURIComponent(runId)}/stop`, {
+    method: "POST",
+  });
+}
+
+export function sendHilUartCommand(
+  benchId: string,
+  command: string,
+  timeoutSec = 15
+): Promise<HilUartCommandResponse> {
+  return apiJson<HilUartCommandResponse>(
+    `/api/v1/hil/benches/${encodeURIComponent(benchId)}/uart-command`,
+    {
+      method: "POST",
+      body: JSON.stringify({ command, timeout_sec: timeoutSec }),
+    }
+  );
+}
+
+export function hilWsUrl(runId: string): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return appendApiKey(`${proto}//${window.location.host}/api/v1/ws/hil/${encodeURIComponent(runId)}`);
 }

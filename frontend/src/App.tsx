@@ -1,5 +1,6 @@
 import {
   Activity,
+  Cpu,
   Hammer,
   History,
   KeyRound,
@@ -20,12 +21,14 @@ import {
   listBuilds,
   listDevices,
   listFleetEvents,
+  listHilBenches,
   listSites,
   listTemplates,
   setOperatorApiKey,
 } from "./api/client";
 import { AdvancedBuilder } from "./components/AdvancedBuilder";
 import { BuildHistory } from "./components/BuildHistory";
+import { HilPanel } from "./components/HilPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { SimpleWizard } from "./components/SimpleWizard";
 import { SitesPanel } from "./components/SitesPanel";
@@ -39,12 +42,13 @@ import {
   type DeviceRecord,
   type FirmwareBuild,
   type HealthStatus,
+  type HilBench,
   type RolePreset,
   type Site,
 } from "./types/forge";
 import { sanitizeDraftForStorage } from "./utils/draftState";
 
-type NavTab = "builder" | "builds" | "sites" | "topology" | "settings";
+type NavTab = "builder" | "builds" | "hil" | "sites" | "topology" | "settings";
 
 const STORAGE_KEY = "openwrt_forge_state_v1";
 
@@ -130,6 +134,7 @@ export function App() {
   const [templates, setTemplates] = useState<ConfigTemplate[]>([]);
   const [events, setEvents] = useState<AdoptionEventRecord[]>([]);
   const [builds, setBuilds] = useState<FirmwareBuild[]>([]);
+  const [hilBenches, setHilBenches] = useState<HilBench[]>([]);
 
   useEffect(() => {
     try {
@@ -159,6 +164,7 @@ export function App() {
     listTemplates().then(setTemplates).catch(onAuthErr);
     listFleetEvents({ limit: 40 }).then(setEvents).catch(onAuthErr);
     listBuilds().then(setBuilds).catch(onAuthErr);
+    listHilBenches().then(setHilBenches).catch(onAuthErr);
   }, []);
 
   useEffect(() => {
@@ -269,6 +275,27 @@ export function App() {
             </span>
             <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
               {builds.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab("hil");
+              listHilBenches().then(setHilBenches).catch(() => {});
+              listBuilds().then(setBuilds).catch(() => {});
+            }}
+            className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
+              tab === "hil"
+                ? "bg-indigo-600/20 text-indigo-300"
+                : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Cpu className="h-4 w-4" />
+              HIL Bench
+            </span>
+            <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
+              {hilBenches.length}
             </span>
           </button>
           <button
@@ -391,8 +418,8 @@ export function App() {
             <div className="font-semibold text-slate-300">Roadmap Status</div>
             <ul className="mt-1.5 space-y-1">
               <li className="text-emerald-300">✓ Phase 1–3A: Builder &amp; QEMU</li>
+              <li className="text-emerald-300">✓ Phase 3B: UART/TFTP HIL (SoC-Agnostic)</li>
               <li className="text-emerald-300">✓ Phase 4: Fleet, Topology &amp; MCP</li>
-              <li>• Phase 3B: Cudy UART/TFTP HIL</li>
               <li>• Phase 5: Local ImageBuilder &amp; UI</li>
             </ul>
           </div>
@@ -408,11 +435,13 @@ export function App() {
                 ? "OpenWrt Firmware Builder"
                 : tab === "builds"
                   ? "Build History & Artifacts"
-                  : tab === "topology"
-                    ? "Fleet Topology & FastMCP Server"
-                    : tab === "settings"
-                      ? "Application Settings & Offline Mirrors"
-                      : "Sites & Fleet Adoption Controller"}
+                  : tab === "hil"
+                    ? "Hardware-in-the-Loop (UART / TFTP Bench)"
+                    : tab === "topology"
+                      ? "Fleet Topology & FastMCP Server"
+                      : tab === "settings"
+                        ? "Application Settings & Offline Mirrors"
+                        : "Sites & Fleet Adoption Controller"}
             </h1>
 
             {tab === "builder" && (
@@ -521,6 +550,7 @@ export function App() {
               onRefresh={() => listBuilds().then(setBuilds).catch(() => {})}
             />
           )}
+          {tab === "hil" && <HilPanel builds={builds} onChanged={refreshData} />}
           {tab === "sites" && (
             <SitesPanel
               sites={sites}

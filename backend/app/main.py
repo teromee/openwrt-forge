@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.db.session import engine, init_db
-from app.routers import app_settings, builder, builds, controller, health, qemu, sites
+from app.routers import app_settings, builder, builds, controller, health, hil, qemu, sites
 
 
 @asynccontextmanager
@@ -46,3 +46,4 @@ app.include_router(sites.router)
 app.include_router(builds.router)
 app.include_router(controller.router)
 app.include_router(qemu.router)
+app.include_router(hil.router)

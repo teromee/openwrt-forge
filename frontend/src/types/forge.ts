@@ -474,6 +474,110 @@ export interface SourceProbeResponse {
   results: SourceProbeItem[];
 }
 
+export type HilPowerControlType = "manual" | "usb_relay" | "tasmota_http" | "shelly_http";
+
+export interface HilBench {
+  id: string;
+  name: string;
+  hardware_target: string;
+  hardware_profile: string;
+  board_model: string;
+  serial_port: string;
+  baud_rate: number;
+  tftp_bind_ip: string;
+  uboot_load_addr: string;
+  power_control_type: HilPowerControlType | string;
+  power_control_config_json: Record<string, unknown>;
+  status: "idle" | "busy" | "offline" | string;
+  detected_flash_chip: string | null;
+  last_seen_at: string | null;
+}
+
+export interface HilBenchCreate {
+  name: string;
+  hardware_target: string;
+  hardware_profile: string;
+  board_model: string;
+  serial_port: string;
+  baud_rate: number;
+  tftp_bind_ip: string;
+  uboot_load_addr: string;
+  power_control_type: HilPowerControlType;
+  power_control_config_json?: Record<string, unknown>;
+}
+
+export interface HilRun {
+  id: string;
+  build_id: string;
+  bench_id: string;
+  boot_mode: "initramfs_ram_only" | "sysupgrade_flash" | string;
+  shadow_profile_used: string;
+  status:
+    | "queued"
+    | "building_initramfs"
+    | "awaiting_power_cycle"
+    | "tftp_loading"
+    | "booting"
+    | "running_checks"
+    | "passed"
+    | "failed"
+    | "timed_out"
+    | "stopped"
+    | string;
+  boot_duration_sec: number | null;
+  checks_json: Record<string, QemuCheckItem | unknown>;
+  uart_log_path: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface HilSerialPort {
+  device: string;
+  description: string;
+  hwid: string;
+  vid_pid: string;
+  chipset?: string;
+  by_id_path?: string;
+  recommended?: boolean;
+}
+
+export interface HilBridgeStatus {
+  online: boolean;
+  bridge_url: string;
+  active_runs: string[];
+  serial_ports: HilSerialPort[];
+  error: string | null;
+}
+
+export interface HilUartCommandResponse {
+  ok: boolean;
+  bench_id: string;
+  serial_port: string;
+  command: string;
+  output: string;
+  blocked: boolean;
+  reason: string | null;
+}
+
+export type HilBootloaderType = "uboot" | "cfe" | "redboot" | "custom";
+
+export interface HilSocPreset {
+  id: string;
+  label: string;
+  soc_family: string;
+  hardware_target: string;
+  hardware_profile: string;
+  board_model: string;
+  bootloader_type: HilBootloaderType;
+  baud_rate: number;
+  uboot_load_addr: string;
+  boot_command: string;
+  uboot_interrupt_key: string;
+  uboot_prompt_regex: string;
+  default_wifi_check: boolean;
+  notes: string;
+}
+
 /** Shared bidirectional draft state synced between Simple 5-Step Wizard and Advanced Mode. */
 export interface BuilderDraftState {
   role: DeviceRole | null;
