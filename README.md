@@ -18,7 +18,7 @@ It unifies **custom firmware image building**, **deterministic package conflict 
 ## Highlights
 
 ### 1. Dual-Mode OpenWrt Firmware Builder
-- **5-Step Guided Simple Wizard**: Build production-ready images in five sequential steps (**Role → Hardware → Network & Wi-Fi → Fleet Adoption → Review & Build**) across five opinionated roles:
+- **5-Step Guided Simple Wizard**: Build experimental custom firmware images in five sequential steps (**Role → Hardware → Network & Wi-Fi → Fleet Adoption → Review & Build**) across five opinionated roles:
   - **Router (Gateway)** — WAN/LAN NAT, DHCP/DNS, `firewall4`, LuCI
   - **Dumb Wireless AP** — Bridged L2 AP with `802.11r` fast roaming and local DHCP/firewall disabled
   - **Smart Wireless AP** — `802.1Q` bridge VLAN filtering, guest isolation, and `usteer` band steering
