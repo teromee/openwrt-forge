@@ -17,6 +17,19 @@ It unifies **custom firmware image building**, **deterministic package conflict 
 
 ---
 
+## Screenshots
+
+### Firmware Builder (Simple 5-Step Wizard)
+![OpenWrt Forge Firmware Builder UI](./docs/screenshots/firmware-builder.png)
+
+### Fleet Topology & FastMCP Server
+![OpenWrt Forge Fleet Topology UI](./docs/screenshots/fleet-topology.png)
+
+### Hardware-in-the-Loop (SoC-Agnostic UART / TFTP HIL Bench) *(Experimental)*
+![OpenWrt Forge HIL Bench UI](./docs/screenshots/hil-bench.png)
+
+---
+
 ## Highlights
 
 ### 1. Dual-Mode OpenWrt Firmware Builder & Offline Mirror Settings
@@ -186,6 +199,7 @@ openwrt-forge/
 │   └── tests/                       # Backend + HIL test suite (pytest + httpx MockTransport)
 ├── docker/agent-ingress/            # Device-only reverse proxy (/api/v1/health, /api/v1/agent/*)
 ├── docker/qemu-runner/              # Headless QEMU x86_64/aarch64 harness, socat bridge & LuCI preview
+├── docs/screenshots/                # README UI screenshots (Firmware Builder, Fleet Topology, HIL Bench)
 ├── hil-bridge/                      # Host-native SoC-agnostic UART/TFTP HIL daemon (CP210x/FTDI/CH34x) [Experimental]
 ├── frontend/                        # React 19 + TypeScript + Vite 6 + Tailwind CSS v4 SPA
 └── mcp-server/                      # Standalone FastMCP server (Streamable HTTP + stdio)
