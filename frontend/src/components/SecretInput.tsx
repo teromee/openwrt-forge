@@ -34,7 +34,8 @@ export function SecretInput({
         type="button"
         disabled={disabled}
         onClick={() => setRevealed((r) => !r)}
-        aria-label={ariaLabel}
+        aria-label={revealed ? ariaLabel.replace(/^Reveal\b/i, "Hide") : ariaLabel}
+        aria-pressed={revealed}
         title={revealed ? "Hide value" : "Reveal value"}
         className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200 disabled:pointer-events-none disabled:opacity-40"
       >

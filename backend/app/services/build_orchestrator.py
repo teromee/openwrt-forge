@@ -15,7 +15,12 @@ from app.db.models import FirmwareBuild
 from app.schemas.builder import PackageResolveRequest
 from app.schemas.builds import BuildArtifact, FirmwareBuildCreate
 from app.schemas.enums import BuildEngine, BuildStatus
-from app.services.asu_client import AsuMetadataService, _validate_path_segment, parse_full_target
+from app.services.asu_client import (
+    AsuMetadataService,
+    _is_public_openwrt_url,
+    _validate_path_segment,
+    parse_full_target,
+)
 from app.services.conflict_resolver import ConflictResolver
 from app.services.uci_generator import UciGeneratorService
 
@@ -147,15 +152,40 @@ class BuildOrchestrator:
         poll_interval_sec: float = 2.0,
         max_polls: int = 180,
         asu_metadata: AsuMetadataService | None = None,
+        asu_fallback_urls: list[str] | None = None,
+        source_priority: str = "remote_first",
+        http_timeout_sec: float = 60.0,
     ) -> None:
         self.builds_dir = builds_dir
         self.asu_base_url = asu_base_url.rstrip("/")
+        self.asu_fallback_urls = [
+            u.strip().rstrip("/") for u in (asu_fallback_urls or []) if u and u.strip()
+        ]
+        self.source_priority = (
+            source_priority
+            if source_priority in ("remote_first", "local_first", "local_only")
+            else "remote_first"
+        )
+        self.http_timeout_sec = max(2.0, float(http_timeout_sec))
         self.uci_generator = uci_generator
         self.resolver = resolver or ConflictResolver()
         self.event_hub = event_hub or build_event_hub
         self.poll_interval_sec = poll_interval_sec
         self.max_polls = max_polls
         self.asu_metadata = asu_metadata
+
+    def _effective_asu_urls(self) -> list[str]:
+        urls: list[str] = []
+        seen: set[str] = set()
+        for raw in [self.asu_base_url, *self.asu_fallback_urls]:
+            u = raw.strip().rstrip("/")
+            if not u or u in seen:
+                continue
+            if self.source_priority == "local_only" and _is_public_openwrt_url(u):
+                continue
+            seen.add(u)
+            urls.append(u)
+        return urls
 
     def create_build_record(self, db: Session, payload: FirmwareBuildCreate) -> FirmwareBuild:
         if payload.engine == BuildEngine.LOCAL_IMAGEBUILDER:
@@ -356,24 +386,73 @@ class BuildOrchestrator:
         )
 
         owns_client = http_client is None
-        client = http_client or httpx.AsyncClient(timeout=60.0, follow_redirects=True)
+        client = http_client or httpx.AsyncClient(
+            timeout=self.http_timeout_sec, follow_redirects=True
+        )
         try:
-            submit_url = f"{self.asu_base_url}/api/v1/build"
-            response = await client.post(submit_url, json=asu_payload)
-            if response.status_code not in (200, 202):
-                raise RuntimeError(f"ASU submit failed ({response.status_code}): {response.text[:300]}")
+            candidates = self._effective_asu_urls()
+            if not candidates:
+                raise RuntimeError(
+                    "No ASU build servers are enabled in 'local_only' mode. Configure a local/LAN ASU server URL in Settings or switch Source Priority."
+                )
+
+            active_asu_url = candidates[0]
+            response: httpx.Response | None = None
+            last_exc: Exception | None = None
+            for idx, candidate in enumerate(candidates):
+                submit_url = f"{candidate}/api/v1/build"
+                try:
+                    response = await client.post(submit_url, json=asu_payload)
+                    if response.status_code in (200, 202):
+                        active_asu_url = candidate
+                        break
+                    if (
+                        response.status_code in (404, 429) or response.status_code >= 500
+                    ) and idx < len(candidates) - 1:
+                        self._record_progress(
+                            session_factory,
+                            build_id,
+                            stage="submitting",
+                            progress_pct=12,
+                            message=f"ASU server {candidate} returned HTTP {response.status_code}; failing over...",
+                        )
+                        continue
+                    raise RuntimeError(
+                        f"ASU submit failed ({response.status_code}): {response.text[:300]}"
+                    )
+                except httpx.HTTPError as exc:
+                    last_exc = exc
+                    if idx < len(candidates) - 1:
+                        self._record_progress(
+                            session_factory,
+                            build_id,
+                            stage="submitting",
+                            progress_pct=12,
+                            message=f"ASU server {candidate} unreachable ({exc}); failing over...",
+                        )
+                        continue
+                    raise
+
+            if response is None:
+                if last_exc is not None:
+                    raise last_exc
+                raise RuntimeError("Failed to submit build to any configured ASU server.")
 
             data = response.json()
             request_hash = data.get("request_hash")
-            if request_hash:
-                self._record_progress(
-                    session_factory,
-                    build_id,
-                    stage="building",
-                    progress_pct=20,
-                    message=f"ASU accepted build (hash: {str(request_hash)[:12]}).",
-                    request_hash=str(request_hash),
-                )
+            self._record_progress(
+                session_factory,
+                build_id,
+                stage="building",
+                progress_pct=20,
+                message=(
+                    f"ASU accepted build on {active_asu_url} (hash: {str(request_hash)[:12]})."
+                    if request_hash
+                    else f"ASU returned build response from {active_asu_url}."
+                ),
+                request_hash=str(request_hash) if request_hash else None,
+                extra_report={"asu_server_used": active_asu_url},
+            )
 
             poll_count = 0
             while response.status_code == 202:
@@ -400,7 +479,7 @@ class BuildOrchestrator:
                     },
                 )
                 await asyncio.sleep(self.poll_interval_sec)
-                poll_url = f"{self.asu_base_url}/api/v1/build/{request_hash}"
+                poll_url = f"{active_asu_url}/api/v1/build/{request_hash}"
                 response = await client.get(poll_url)
                 if response.status_code not in (200, 202):
                     raise RuntimeError(f"ASU poll failed ({response.status_code}): {response.text[:300]}")
@@ -469,9 +548,9 @@ class BuildOrchestrator:
                     )
                 img_type = str(img.get("type", "sysupgrade"))
                 download_url = (
-                    f"{self.asu_base_url}/store/{bin_dir}/{orig_filename}"
+                    f"{active_asu_url}/store/{bin_dir}/{orig_filename}"
                     if bin_dir
-                    else f"{self.asu_base_url}/store/{orig_filename}"
+                    else f"{active_asu_url}/store/{orig_filename}"
                 )
 
                 friendly_name = format_friendly_artifact_name(

@@ -413,6 +413,65 @@ export interface HealthStatus {
   database: string;
   toh_cached_devices: number;
   supported_package_managers: string[];
+  source_priority?: SourcePriority;
+}
+
+export type SourcePriority = "remote_first" | "local_first" | "local_only";
+
+export interface LocalMirrorStatus {
+  local_mirror_dir: string;
+  local_mirror_exists: boolean;
+  has_local_overview: boolean;
+  local_profile_files: number;
+  local_package_index_files: number;
+  local_toh_db_path: string;
+  local_toh_db_exists: boolean;
+  local_toh_db_size_bytes: number | null;
+  local_toh_db_device_count: number | null;
+  local_toh_db_updated_at: string | null;
+  cached_toh_devices: number;
+  cached_toh_source: string;
+  cached_asu_profiles: number;
+  cached_package_indices: number;
+}
+
+export interface AppSettings {
+  source_priority: SourcePriority;
+  asu_urls: string[];
+  package_download_urls: string[];
+  toh_urls: string[];
+  local_mirror_dir: string;
+  local_toh_db_path: string;
+  cache_ttl_seconds: number;
+  http_timeout_seconds: number;
+  using_defaults: boolean;
+  status: LocalMirrorStatus;
+}
+
+export interface AppSettingsUpdate {
+  source_priority?: SourcePriority;
+  asu_urls?: string[];
+  package_download_urls?: string[];
+  toh_urls?: string[];
+  local_mirror_dir?: string;
+  local_toh_db_path?: string;
+  cache_ttl_seconds?: number;
+  http_timeout_seconds?: number;
+}
+
+export interface SourceProbeItem {
+  category: "asu" | "packages" | "toh" | "local_mirror" | "local_toh_db" | string;
+  target: string;
+  ok: boolean;
+  skipped_by_mode: boolean;
+  status_code: number | null;
+  latency_ms: number | null;
+  detail: string;
+}
+
+export interface SourceProbeResponse {
+  source_priority: SourcePriority;
+  results: SourceProbeItem[];
 }
 
 /** Shared bidirectional draft state synced between Simple 5-Step Wizard and Advanced Mode. */

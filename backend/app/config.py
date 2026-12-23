@@ -60,6 +60,24 @@ class Settings(BaseSettings):
         return self.data_dir / "cache" / "asu"
 
     @property
+    def app_settings_path(self) -> Path:
+        return self.data_dir / "app_settings.json"
+
+    @property
+    def local_mirror_dir(self) -> Path:
+        override = os.environ.get("FORGE_LOCAL_MIRROR_DIR", "").strip()
+        if override:
+            return Path(override)
+        return self.data_dir / "local-mirror"
+
+    @property
+    def local_toh_db_path(self) -> Path:
+        override = os.environ.get("FORGE_LOCAL_TOH_DB_PATH", "").strip()
+        if override:
+            return Path(override)
+        return self.local_mirror_dir / "toh.json"
+
+    @property
     def builds_dir(self) -> Path:
         return self.data_dir / "builds"
 
@@ -76,6 +94,7 @@ class Settings(BaseSettings):
             self.data_dir,
             self.data_dir / "cache",
             self.asu_cache_dir,
+            self.local_mirror_dir,
             self.builds_dir,
             self.qemu_logs_dir,
             self.hil_logs_dir,

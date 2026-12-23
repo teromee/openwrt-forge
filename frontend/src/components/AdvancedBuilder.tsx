@@ -1164,13 +1164,14 @@ export function AdvancedBuilder({
         {section === "uci" && (
           <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/70 p-5">
             {(() => {
-              const isCustom = draft.useCustomUciOverride;
+              const isCustomMode = draft.useCustomUciOverride;
+              const hasCustomScript = Boolean(draft.customUciDefaults?.trim());
               const isStale = Boolean(
-                isCustom &&
+                isCustomMode &&
                   draft.customUciSnapshotKey !== null &&
                   draft.customUciSnapshotKey !== computeSettingsFingerprint(draft)
               );
-              const displayedBytes = isCustom
+              const displayedBytes = isCustomMode
                 ? new TextEncoder().encode(draft.customUciDefaults ?? "").length
                 : generatedUciBytes;
               return (
@@ -1179,22 +1180,26 @@ export function AdvancedBuilder({
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <h2 className="text-sm font-semibold text-slate-100">
-                          First-Boot Script (`/etc/uci-defaults/99-forge-bootstrap`)
+                          First-Boot Script (/etc/uci-defaults/99-forge-bootstrap)
                         </h2>
                         <span
                           className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                            isCustom
+                            isCustomMode
                               ? "bg-amber-500/20 text-amber-200"
                               : "bg-emerald-500/20 text-emerald-300"
                           }`}
                         >
-                          {isCustom ? "Submitting: Custom Override" : "Submitting: Auto-Generated"}
+                          {isCustomMode
+                            ? hasCustomScript
+                              ? "Submitting: Custom Override"
+                              : "Custom Override (Empty Fallback)"
+                            : "Submitting: Auto-Generated"}
                         </span>
                       </div>
                       <p className="mt-0.5 text-xs text-slate-400">
                         {displayedBytes !== null
                           ? `${displayedBytes} UTF-8 bytes / 20480 ASU max${
-                              !isCustom && generatedUciFits === false ? " (exceeds ASU limit!)" : ""
+                              !isCustomMode && generatedUciFits === false ? " (exceeds ASU limit!)" : ""
                             }`
                           : "Auto-generated from Network/Wi-Fi/Role/Adoption settings on build unless you enable Custom Override."}
                       </p>
@@ -1209,7 +1214,7 @@ export function AdvancedBuilder({
                         <RefreshCw className={`h-3 w-3 ${uciLoading ? "animate-spin" : ""}`} />
                         Generate From Settings
                       </button>
-                      {!isCustom ? (
+                      {!isCustomMode ? (
                         <button
                           type="button"
                           onClick={handleEditAsCustomOverride}
@@ -1244,7 +1249,7 @@ export function AdvancedBuilder({
                     </div>
                   )}
 
-                  {isCustom ? (
+                  {isCustomMode ? (
                     <textarea
                       rows={12}
                       value={draft.customUciDefaults ?? ""}
@@ -1277,9 +1282,10 @@ export function AdvancedBuilder({
       {/* Right Column: Live Conflict Diff Panel + Build Progress */}
       <div className="space-y-4 xl:col-span-5">
         {(() => {
-          const isCustom = Boolean(draft.useCustomUciOverride && draft.customUciDefaults?.trim());
+          const isCustomMode = draft.useCustomUciOverride;
+          const hasCustomScript = Boolean(draft.customUciDefaults?.trim());
           const isStale = Boolean(
-            draft.useCustomUciOverride &&
+            isCustomMode &&
               draft.customUciSnapshotKey !== null &&
               draft.customUciSnapshotKey !== computeSettingsFingerprint(draft)
           );
@@ -1289,12 +1295,16 @@ export function AdvancedBuilder({
                 <span className="text-slate-400">First-Boot Script Source</span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                    isCustom
+                    isCustomMode
                       ? "bg-amber-500/20 text-amber-200"
                       : "bg-emerald-500/20 text-emerald-300"
                   }`}
                 >
-                  {isCustom ? "Submitting: Custom Override" : "Submitting: Auto-Generated"}
+                  {isCustomMode
+                    ? hasCustomScript
+                      ? "Submitting: Custom Override"
+                      : "Custom Override (Empty Fallback)"
+                    : "Submitting: Auto-Generated"}
                 </span>
               </div>
               {isStale && (

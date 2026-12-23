@@ -140,6 +140,7 @@ export function SitesPanel({
       await deleteSite(siteId);
       if (editingId === siteId) setEditingId(null);
       if (confirmDeleteSiteId === siteId) setConfirmDeleteSiteId(null);
+      if (revealedToken?.id === siteId) setRevealedToken(null);
       onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete site");
@@ -160,7 +161,7 @@ export function SitesPanel({
           }`}
         >
           <Server className="h-3.5 w-3.5" />
-          Sites &amp; Fleet Devices ({devices.length})
+          Sites ({sites.length}) &amp; Devices ({devices.length})
         </button>
         <button
           type="button"

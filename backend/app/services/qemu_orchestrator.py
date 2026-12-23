@@ -8,6 +8,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from sqlalchemy.orm import Session, sessionmaker
@@ -18,6 +19,11 @@ from app.schemas.qemu import QemuRunCreate
 from app.security import extract_enrollment_token_from_uci, sanitize_uci_for_shadow_build
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_public_openwrt_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host == "openwrt.org" or host.endswith(".openwrt.org")
 
 _HW_PACKAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^-?kmod-(ath|mt76|mt79|brcm|iwl|rt2|qca|mwifiex|rtl|b43|carl9170)"),
@@ -90,14 +96,39 @@ class QemuOrchestrator:
         event_hub: QemuEventHub | None = None,
         poll_interval_sec: float = 2.0,
         max_polls: int = 180,
+        asu_fallback_urls: list[str] | None = None,
+        source_priority: str = "remote_first",
+        http_timeout_sec: float = 60.0,
     ) -> None:
         self.builds_dir = builds_dir
         self.qemu_logs_dir = qemu_logs_dir
         self.asu_base_url = asu_base_url.rstrip("/")
+        self.asu_fallback_urls = [
+            u.strip().rstrip("/") for u in (asu_fallback_urls or []) if u and u.strip()
+        ]
+        self.source_priority = (
+            source_priority
+            if source_priority in ("remote_first", "local_first", "local_only")
+            else "remote_first"
+        )
+        self.http_timeout_sec = max(2.0, float(http_timeout_sec))
         self.qemu_runner_url = qemu_runner_url.rstrip("/")
         self.event_hub = event_hub or qemu_event_hub
         self.poll_interval_sec = poll_interval_sec
         self.max_polls = max_polls
+
+    def _effective_asu_urls(self) -> list[str]:
+        urls: list[str] = []
+        seen: set[str] = set()
+        for raw in [self.asu_base_url, *self.asu_fallback_urls]:
+            u = raw.strip().rstrip("/")
+            if not u or u in seen:
+                continue
+            if self.source_priority == "local_only" and _is_public_openwrt_url(u):
+                continue
+            seen.add(u)
+            urls.append(u)
+        return urls
 
     def create_run_record(
         self,
@@ -338,9 +369,52 @@ class QemuOrchestrator:
         if safe_defaults:
             asu_payload["defaults"] = safe_defaults
 
-        resp = await http_client.post(f"{self.asu_base_url}/api/v1/build", json=asu_payload)
-        if resp.status_code not in (200, 202):
-            raise RuntimeError(f"ASU shadow build submit failed ({resp.status_code}): {resp.text[:250]}")
+        candidates = self._effective_asu_urls()
+        if not candidates:
+            raise RuntimeError(
+                "No ASU servers available in 'local_only' mode for shadow QEMU image build."
+            )
+
+        active_asu_url = candidates[0]
+        resp: httpx.Response | None = None
+        last_exc: Exception | None = None
+        for idx, candidate in enumerate(candidates):
+            try:
+                resp = await http_client.post(f"{candidate}/api/v1/build", json=asu_payload)
+                if resp.status_code in (200, 202):
+                    active_asu_url = candidate
+                    break
+                if (
+                    resp.status_code in (404, 429) or resp.status_code >= 500
+                ) and idx < len(candidates) - 1:
+                    await self.event_hub.publish(
+                        run_id,
+                        {
+                            "type": "console",
+                            "line": f"[asu-shadow] {candidate} returned HTTP {resp.status_code}; failing over...",
+                        },
+                    )
+                    continue
+                raise RuntimeError(
+                    f"ASU shadow build submit failed ({resp.status_code}): {resp.text[:250]}"
+                )
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if idx < len(candidates) - 1:
+                    await self.event_hub.publish(
+                        run_id,
+                        {
+                            "type": "console",
+                            "line": f"[asu-shadow] {candidate} unreachable ({exc}); failing over...",
+                        },
+                    )
+                    continue
+                raise
+
+        if resp is None:
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("Failed to submit ASU shadow build.")
 
         data = resp.json()
         req_hash = data.get("request_hash")
@@ -355,7 +429,7 @@ class QemuOrchestrator:
                 {"type": "console", "line": f"[asu-shadow] {detail}"},
             )
             await asyncio.sleep(self.poll_interval_sec)
-            resp = await http_client.get(f"{self.asu_base_url}/api/v1/build/{req_hash}")
+            resp = await http_client.get(f"{active_asu_url}/api/v1/build/{req_hash}")
             if resp.status_code not in (200, 202):
                 raise RuntimeError(f"ASU shadow poll failed ({resp.status_code}): {resp.text[:250]}")
             data = resp.json()
@@ -385,9 +459,9 @@ class QemuOrchestrator:
                 "refusing to boot unverified shadow image."
             )
         dl_url = (
-            f"{self.asu_base_url}/store/{bin_dir}/{orig_name}"
+            f"{active_asu_url}/store/{bin_dir}/{orig_name}"
             if bin_dir
-            else f"{self.asu_base_url}/store/{orig_name}"
+            else f"{active_asu_url}/store/{orig_name}"
         )
         art_resp = await http_client.get(dl_url)
         art_resp.raise_for_status()

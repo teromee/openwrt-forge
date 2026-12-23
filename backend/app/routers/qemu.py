@@ -24,6 +24,7 @@ from app.db.session import SessionLocal, get_db
 from app.schemas.enums import BuildEngine, QemuRunStatus
 from app.schemas.qemu import QemuRunCreate, QemuRunRead
 from app.security import require_operator_auth, verify_ws_operator_auth
+from app.services.app_settings import AppSettingsService
 from app.services.qemu_orchestrator import QemuOrchestrator, qemu_event_hub
 
 router = APIRouter(prefix="/api/v1", tags=["qemu"])
@@ -46,12 +47,16 @@ _TERMINAL_STATES = {
 
 
 def get_qemu_orchestrator() -> QemuOrchestrator:
+    runtime, _ = AppSettingsService(settings).load()
     return QemuOrchestrator(
         builds_dir=settings.builds_dir,
         qemu_logs_dir=settings.qemu_logs_dir,
-        asu_base_url=settings.asu_base_url,
+        asu_base_url=runtime.asu_urls[0],
         qemu_runner_url=settings.qemu_runner_url,
         event_hub=qemu_event_hub,
+        asu_fallback_urls=runtime.asu_urls[1:],
+        source_priority=runtime.source_priority,
+        http_timeout_sec=max(runtime.http_timeout_seconds, 60.0),
     )
 
 

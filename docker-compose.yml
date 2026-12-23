@@ -11,6 +11,8 @@ services:
       FORGE_ASU_BASE_URL: ${FORGE_ASU_BASE_URL:-https://sysupgrade.openwrt.org}
       FORGE_TOH_JSON_URL: ${FORGE_TOH_JSON_URL:-https://openwrt.org/toh.json}
       FORGE_OPENWRT_DOWNLOADS_URL: ${FORGE_OPENWRT_DOWNLOADS_URL:-https://downloads.openwrt.org}
+      FORGE_LOCAL_MIRROR_DIR: ${FORGE_LOCAL_MIRROR_DIR:-/data/local-mirror}
+      FORGE_LOCAL_TOH_DB_PATH: ${FORGE_LOCAL_TOH_DB_PATH:-/data/local-mirror/toh.json}
       FORGE_HIL_BRIDGE_URL: ${FORGE_HIL_BRIDGE_URL:-http://host.docker.internal:8003}
       FORGE_QEMU_RUNNER_URL: ${FORGE_QEMU_RUNNER_URL:-http://qemu-runner:8001}
       FORGE_QEMU_WEBUI_URL: ${FORGE_QEMU_WEBUI_URL:-http://localhost:8085}
@@ -20,6 +22,8 @@ services:
     volumes:
       - forge_data:/data
       - ./agent:/app/agent:ro
+      # Optional offline OpenWrt mirror & ToH DB directory bind-mounted inside container:
+      # - ${HOST_OPENWRT_MIRROR_DIR:-./data/local-mirror}:/data/local-mirror:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:

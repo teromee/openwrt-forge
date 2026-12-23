@@ -12,6 +12,7 @@ from app.schemas.builder import (
 )
 from app.schemas.presets import ROLE_PRESETS, RolePreset
 from app.security import require_operator_auth
+from app.services.app_settings import AppSettingsService
 from app.services.asu_client import AsuMetadataService, parse_full_target
 from app.services.conflict_resolver import ConflictResolver
 from app.services.toh_sync import TohService
@@ -26,19 +27,34 @@ _resolver = ConflictResolver()
 
 
 def _get_toh_service() -> TohService:
+    app_svc = AppSettingsService(settings)
+    runtime, _ = app_svc.load()
+    _mirror_dir, toh_db_path = app_svc.resolve_paths(runtime)
     return TohService(
         cache_path=settings.toh_cache_path,
-        toh_url=settings.toh_json_url,
-        ttl_seconds=settings.cache_ttl_seconds,
+        toh_url=runtime.toh_urls[0] if runtime.toh_urls else settings.toh_json_url,
+        ttl_seconds=runtime.cache_ttl_seconds,
+        extra_toh_urls=runtime.toh_urls[1:],
+        local_toh_db_path=toh_db_path,
+        source_priority=runtime.source_priority,
+        http_timeout_sec=runtime.http_timeout_seconds,
     )
 
 
 def _get_asu_service() -> AsuMetadataService:
+    app_svc = AppSettingsService(settings)
+    runtime, _ = app_svc.load()
+    mirror_dir, _toh_db_path = app_svc.resolve_paths(runtime)
     return AsuMetadataService(
         cache_dir=settings.asu_cache_dir,
-        base_url=settings.asu_base_url,
-        ttl_seconds=settings.cache_ttl_seconds,
-        downloads_url=settings.openwrt_downloads_url,
+        base_url=runtime.asu_urls[0],
+        ttl_seconds=runtime.cache_ttl_seconds,
+        downloads_url=runtime.package_download_urls[0] if runtime.package_download_urls else "",
+        extra_base_urls=runtime.asu_urls[1:],
+        extra_downloads_urls=runtime.package_download_urls[1:],
+        local_mirror_dir=mirror_dir,
+        source_priority=runtime.source_priority,
+        http_timeout_sec=runtime.http_timeout_seconds,
     )
 
 

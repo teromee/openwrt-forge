@@ -1,5 +1,7 @@
 import type {
   AdoptionEventRecord,
+  AppSettings,
+  AppSettingsUpdate,
   BuilderDraftState,
   BuildMode,
   ConfigTemplate,
@@ -16,6 +18,7 @@ import type {
   RolePreset,
   Site,
   SiteCreateResponse,
+  SourceProbeResponse,
   TohSearchResponse,
   TohStatusResponse,
   TohSyncResult,
@@ -480,4 +483,37 @@ export function getQemuPreviewStatus(): Promise<QemuPreviewStatus> {
 
 export function stopQemuPreview(): Promise<QemuPreviewStatus> {
   return apiJson<QemuPreviewStatus>("/api/v1/qemu/preview/stop", { method: "POST" });
+}
+
+export function getAppSettings(): Promise<AppSettings> {
+  return apiJson<AppSettings>("/api/v1/settings");
+}
+
+export function updateAppSettings(payload: AppSettingsUpdate): Promise<AppSettings> {
+  return apiJson<AppSettings>("/api/v1/settings", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function resetAppSettings(): Promise<AppSettings> {
+  return apiJson<AppSettings>("/api/v1/settings/reset", { method: "POST" });
+}
+
+export function testAppSources(payload?: AppSettingsUpdate): Promise<SourceProbeResponse> {
+  return apiJson<SourceProbeResponse>("/api/v1/settings/test-sources", {
+    method: "POST",
+    body: payload ? JSON.stringify(payload) : undefined,
+  });
+}
+
+export function snapshotLocalTohDb(): Promise<AppSettings> {
+  return apiJson<AppSettings>("/api/v1/settings/local-db/snapshot", { method: "POST" });
+}
+
+export function importLocalTohDb(payload?: unknown): Promise<AppSettings> {
+  return apiJson<AppSettings>("/api/v1/settings/local-db/import", {
+    method: "POST",
+    body: JSON.stringify(payload !== undefined ? { payload } : {}),
+  });
 }

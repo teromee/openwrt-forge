@@ -7,6 +7,7 @@ import {
   Network,
   RotateCcw,
   Server,
+  Settings,
   Sliders,
   Wand2,
   X,
@@ -25,6 +26,7 @@ import {
 } from "./api/client";
 import { AdvancedBuilder } from "./components/AdvancedBuilder";
 import { BuildHistory } from "./components/BuildHistory";
+import { SettingsPanel } from "./components/SettingsPanel";
 import { SimpleWizard } from "./components/SimpleWizard";
 import { SitesPanel } from "./components/SitesPanel";
 import { TopologyView } from "./components/TopologyView";
@@ -42,7 +44,7 @@ import {
 } from "./types/forge";
 import { sanitizeDraftForStorage } from "./utils/draftState";
 
-type NavTab = "builder" | "builds" | "sites" | "topology";
+type NavTab = "builder" | "builds" | "sites" | "topology" | "settings";
 
 const STORAGE_KEY = "openwrt_forge_state_v1";
 
@@ -312,6 +314,31 @@ export function App() {
               {devices.length}
             </span>
           </button>
+          <button
+            type="button"
+            onClick={() => setTab("settings")}
+            className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
+              tab === "settings"
+                ? "bg-indigo-600/20 text-indigo-300"
+                : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Settings className="h-4 w-4" />
+              Settings
+            </span>
+            {health?.source_priority && health.source_priority !== "remote_first" && (
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                  health.source_priority === "local_only"
+                    ? "bg-amber-500/20 text-amber-300"
+                    : "bg-indigo-500/20 text-indigo-300"
+                }`}
+              >
+                {health.source_priority === "local_only" ? "Offline" : "Local"}
+              </span>
+            )}
+          </button>
         </nav>
 
         <div className="mt-auto space-y-3">
@@ -383,7 +410,9 @@ export function App() {
                   ? "Build History & Artifacts"
                   : tab === "topology"
                     ? "Fleet Topology & FastMCP Server"
-                    : "Sites & Fleet Adoption Controller"}
+                    : tab === "settings"
+                      ? "Application Settings & Offline Mirrors"
+                      : "Sites & Fleet Adoption Controller"}
             </h1>
 
             {tab === "builder" && (
@@ -417,6 +446,21 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2 text-xs">
+            {health?.source_priority && health.source_priority !== "remote_first" && (
+              <button
+                type="button"
+                onClick={() => setTab("settings")}
+                title="Open Application Settings"
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium transition ${
+                  health.source_priority === "local_only"
+                    ? "bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                    : "bg-indigo-500/15 text-indigo-300 hover:bg-indigo-500/25"
+                }`}
+              >
+                <Settings className="h-3.5 w-3.5" />
+                {health.source_priority === "local_only" ? "Local-Only Mode" : "Local-First Mode"}
+              </button>
+            )}
             <span
               className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${
                 health?.status === "ok"
@@ -490,6 +534,7 @@ export function App() {
           {tab === "topology" && (
             <TopologyView templates={templates} onFleetChanged={refreshData} />
           )}
+          {tab === "settings" && <SettingsPanel onSettingsChanged={refreshData} />}
         </main>
       </div>
     </div>

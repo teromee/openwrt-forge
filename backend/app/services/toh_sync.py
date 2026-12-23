@@ -6,10 +6,16 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from app.schemas.builder import ProfileCandidate, TohDevice, TohSearchResponse
+
+
+def _is_public_openwrt_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host == "openwrt.org" or host.endswith(".openwrt.org")
 
 _NUM_RE = re.compile(r"(\d+(?:\.\d+)?)")
 _CUDY_3000_RE = re.compile(r"\b(WR3000|TR3000|RE3000)", re.IGNORECASE)
@@ -156,12 +162,37 @@ class TohService:
         toh_url: str,
         ttl_seconds: int = 86400,
         seed_path: Path | None = None,
+        extra_toh_urls: list[str] | None = None,
+        local_toh_db_path: Path | None = None,
+        source_priority: str = "remote_first",
+        http_timeout_sec: float = 60.0,
     ) -> None:
         self.cache_path = cache_path
         self.meta_path = cache_path.with_name("toh_meta.json")
-        self.toh_url = toh_url
+        self.toh_url = toh_url.strip()
+        self.extra_toh_urls = [u.strip() for u in (extra_toh_urls or []) if u and u.strip()]
         self.ttl_seconds = ttl_seconds
         self.seed_path = seed_path if seed_path is not None else SEED_FILE
+        self.local_toh_db_path = local_toh_db_path
+        self.source_priority = (
+            source_priority
+            if source_priority in ("remote_first", "local_first", "local_only")
+            else "remote_first"
+        )
+        self.http_timeout_sec = max(2.0, float(http_timeout_sec))
+
+    def _effective_toh_urls(self) -> list[str]:
+        urls: list[str] = []
+        seen: set[str] = set()
+        for raw in [self.toh_url, *self.extra_toh_urls]:
+            u = raw.strip()
+            if not u or u in seen:
+                continue
+            if self.source_priority == "local_only" and _is_public_openwrt_url(u):
+                continue
+            seen.add(u)
+            urls.append(u)
+        return urls
 
     @staticmethod
     def parse_toh_json(raw: Any) -> list[TohDevice]:
@@ -310,97 +341,205 @@ class TohService:
             "cache_fresh": self.is_cache_fresh(),
         }
 
-    async def sync_incremental(
+    def _merge_devices_into_cache(
         self,
-        force_full: bool = False,
-        http_client: httpx.AsyncClient | None = None,
+        incoming_devices: list[TohDevice],
+        *,
+        source_label: str,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        sync_source_url: str | None = None,
     ) -> dict[str, Any]:
-        """Check cloud OpenWrt ToH using ETag/If-Modified-Since and merge only new/updated rows."""
         now_iso = datetime.now(UTC).isoformat()
         meta = self._read_meta()
         existing_devices = self.load_cached()
         existing_map = {_device_key(d): _device_to_canonical_dict(d) for d in existing_devices}
 
-        headers: dict[str, str] = {}
-        if not force_full:
-            if meta.get("etag"):
-                headers["If-None-Match"] = str(meta["etag"])
-            if meta.get("last_modified"):
-                headers["If-Modified-Since"] = str(meta["last_modified"])
-
-        owns_client = http_client is None
-        client = http_client or httpx.AsyncClient(timeout=60.0, follow_redirects=True)
-        try:
-            response = await client.get(self.toh_url, headers=headers)
-            if response.status_code == 304:
-                meta["last_checked_at"] = now_iso
-                meta["last_added_count"] = 0
-                meta["last_updated_count"] = 0
-                self._write_meta(meta)
-                return {
-                    "status": "up_to_date",
-                    "added": 0,
-                    "updated": 0,
-                    "total": len(existing_devices),
-                    "last_synced_at": meta.get("last_synced_at"),
-                    "last_checked_at": now_iso,
-                }
-
-            response.raise_for_status()
-            cloud_payload = response.json()
-            cloud_devices = self.parse_toh_json(cloud_payload)
-
-            added = 0
-            updated = 0
-            for dev in cloud_devices:
-                key = _device_key(dev)
-                canonical = _device_to_canonical_dict(dev)
-                if key not in existing_map:
+        added = 0
+        updated = 0
+        for dev in incoming_devices:
+            key = _device_key(dev)
+            canonical = _device_to_canonical_dict(dev)
+            if key not in existing_map:
+                existing_map[key] = canonical
+                added += 1
+            else:
+                prev_entry = existing_map[key]
+                if prev_entry.get("profile_status") in ("verified", "ambiguous"):
+                    if not canonical.get("asu_profile") and prev_entry.get("asu_profile"):
+                        canonical["asu_profile"] = prev_entry["asu_profile"]
+                    if not canonical.get("install_layout") and prev_entry.get("install_layout"):
+                        canonical["install_layout"] = prev_entry["install_layout"]
+                    if not canonical.get("reviewed_release") and prev_entry.get("reviewed_release"):
+                        canonical["reviewed_release"] = prev_entry["reviewed_release"]
+                    if canonical.get("profile_status") == "unverified":
+                        canonical["profile_status"] = prev_entry["profile_status"]
+                    if not canonical.get("candidate_profiles") and prev_entry.get("candidate_profiles"):
+                        canonical["candidate_profiles"] = prev_entry["candidate_profiles"]
+                if prev_entry != canonical:
                     existing_map[key] = canonical
-                    added += 1
-                else:
-                    prev_entry = existing_map[key]
-                    if prev_entry.get("profile_status") in ("verified", "ambiguous"):
-                        if not canonical.get("asu_profile") and prev_entry.get("asu_profile"):
-                            canonical["asu_profile"] = prev_entry["asu_profile"]
-                        if not canonical.get("install_layout") and prev_entry.get("install_layout"):
-                            canonical["install_layout"] = prev_entry["install_layout"]
-                        if not canonical.get("reviewed_release") and prev_entry.get("reviewed_release"):
-                            canonical["reviewed_release"] = prev_entry["reviewed_release"]
-                        if canonical.get("profile_status") == "unverified":
-                            canonical["profile_status"] = prev_entry["profile_status"]
-                        if not canonical.get("candidate_profiles") and prev_entry.get("candidate_profiles"):
-                            canonical["candidate_profiles"] = prev_entry["candidate_profiles"]
-                    if prev_entry != canonical:
-                        existing_map[key] = canonical
-                        updated += 1
+                    updated += 1
 
-            merged_devices = self.parse_toh_json(list(existing_map.values()))
-            self._write_devices_cache(merged_devices)
+        merged_devices = self.parse_toh_json(list(existing_map.values()))
+        self._write_devices_cache(merged_devices)
 
-            new_meta = {
-                "etag": response.headers.get("etag") or meta.get("etag"),
-                "last_modified": response.headers.get("last-modified") or meta.get("last_modified"),
-                "last_synced_at": now_iso,
-                "last_checked_at": now_iso,
-                "total_devices": len(merged_devices),
-                "source": "cloud_incremental",
-                "last_added_count": added,
-                "last_updated_count": updated,
-            }
-            self._write_meta(new_meta)
+        new_meta: dict[str, Any] = {
+            "etag": etag if etag is not None else meta.get("etag"),
+            "last_modified": last_modified if last_modified is not None else meta.get("last_modified"),
+            "last_synced_at": now_iso,
+            "last_checked_at": now_iso,
+            "total_devices": len(merged_devices),
+            "source": source_label,
+            "last_added_count": added,
+            "last_updated_count": updated,
+        }
+        if sync_source_url:
+            new_meta["source_url"] = sync_source_url
+        self._write_meta(new_meta)
 
-            return {
-                "status": "updated" if (added > 0 or updated > 0) else "up_to_date",
-                "added": added,
-                "updated": updated,
-                "total": len(merged_devices),
-                "last_synced_at": now_iso,
-                "last_checked_at": now_iso,
-            }
-        finally:
-            if owns_client:
-                await client.aclose()
+        return {
+            "status": "updated" if (added > 0 or updated > 0) else "up_to_date",
+            "added": added,
+            "updated": updated,
+            "total": len(merged_devices),
+            "source": source_label,
+            "last_synced_at": now_iso,
+            "last_checked_at": now_iso,
+        }
+
+    def export_to_local_db(self, target_path: Path | None = None) -> tuple[Path, int]:
+        dest = target_path or self.local_toh_db_path
+        if dest is None:
+            raise ValueError("No local ToH DB path configured.")
+        devices = self.load_cached()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        payload = [_device_to_canonical_dict(d) for d in devices]
+        tmp = dest.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(dest)
+        return dest, len(devices)
+
+    def import_local_db(
+        self,
+        raw_payload: Any | None = None,
+        source_path: Path | None = None,
+    ) -> dict[str, Any]:
+        src = source_path or self.local_toh_db_path
+        if raw_payload is not None:
+            devices = self.parse_toh_json(raw_payload)
+            if not devices:
+                raise ValueError(
+                    "Uploaded JSON did not contain any recognizable OpenWrt ToH devices."
+                )
+            if src is not None:
+                src.parent.mkdir(parents=True, exist_ok=True)
+                to_write = (
+                    raw_payload
+                    if isinstance(raw_payload, (dict, list))
+                    else [_device_to_canonical_dict(d) for d in devices]
+                )
+                tmp = src.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(to_write, indent=2), encoding="utf-8")
+                tmp.replace(src)
+        else:
+            if src is None or not src.is_file():
+                raise FileNotFoundError(f"Local ToH DB file not found: {src}")
+            raw = json.loads(src.read_text(encoding="utf-8"))
+            devices = self.parse_toh_json(raw)
+            if not devices:
+                raise ValueError(f"Local ToH DB file at '{src}' contains 0 recognizable devices.")
+
+        return self._merge_devices_into_cache(
+            devices,
+            source_label="local_toh_db",
+            sync_source_url=str(src) if src is not None else None,
+        )
+
+    def _try_local_db_sync(self) -> dict[str, Any] | None:
+        if self.local_toh_db_path is None or not self.local_toh_db_path.is_file():
+            return None
+        try:
+            return self.import_local_db(source_path=self.local_toh_db_path)
+        except (OSError, json.JSONDecodeError, ValueError):
+            return None
+
+    async def sync_incremental(
+        self,
+        force_full: bool = False,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
+        """Check OpenWrt ToH mirrors (or local ToH DB) using ETag/If-Modified-Since and merge updates."""
+        now_iso = datetime.now(UTC).isoformat()
+        meta = self._read_meta()
+        existing_devices = self.load_cached()
+
+        if self.source_priority in ("local_first", "local_only"):
+            local_res = self._try_local_db_sync()
+            if local_res is not None:
+                return local_res
+
+        candidate_urls = self._effective_toh_urls()
+        last_exc: Exception | None = None
+
+        if candidate_urls:
+            owns_client = http_client is None
+            client = http_client or httpx.AsyncClient(
+                timeout=self.http_timeout_sec, follow_redirects=True
+            )
+            try:
+                for idx, url in enumerate(candidate_urls):
+                    headers: dict[str, str] = {}
+                    if not force_full and (idx == 0 or url == meta.get("source_url")):
+                        if meta.get("etag"):
+                            headers["If-None-Match"] = str(meta["etag"])
+                        if meta.get("last_modified"):
+                            headers["If-Modified-Since"] = str(meta["last_modified"])
+
+                    try:
+                        response = await client.get(url, headers=headers)
+                        if response.status_code == 304:
+                            meta["last_checked_at"] = now_iso
+                            meta["last_added_count"] = 0
+                            meta["last_updated_count"] = 0
+                            self._write_meta(meta)
+                            return {
+                                "status": "up_to_date",
+                                "added": 0,
+                                "updated": 0,
+                                "total": len(existing_devices),
+                                "last_synced_at": meta.get("last_synced_at"),
+                                "last_checked_at": now_iso,
+                            }
+
+                        response.raise_for_status()
+                        cloud_payload = response.json()
+                        cloud_devices = self.parse_toh_json(cloud_payload)
+                        return self._merge_devices_into_cache(
+                            cloud_devices,
+                            source_label="cloud_incremental",
+                            etag=response.headers.get("etag"),
+                            last_modified=response.headers.get("last-modified"),
+                            sync_source_url=url,
+                        )
+                    except (httpx.HTTPError, ValueError) as exc:
+                        last_exc = exc
+                        continue
+            finally:
+                if owns_client:
+                    await client.aclose()
+
+        if self.source_priority == "remote_first":
+            local_res = self._try_local_db_sync()
+            if local_res is not None:
+                return local_res
+
+        if isinstance(last_exc, httpx.HTTPError):
+            raise last_exc
+        if last_exc is not None:
+            raise httpx.ConnectError(str(last_exc)) from last_exc
+        raise httpx.ConnectError(
+            "No OpenWrt ToH sources reachable under current source_priority."
+        )
 
     async def sync(self, force: bool = False) -> int:
         result = await self.sync_incremental(force_full=force)
@@ -410,6 +549,25 @@ class TohService:
         if self.cache_path.exists():
             raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
             return self.parse_toh_json(raw)
+        if self.local_toh_db_path and self.local_toh_db_path.is_file():
+            try:
+                raw = json.loads(self.local_toh_db_path.read_text(encoding="utf-8"))
+                devices = self.parse_toh_json(raw)
+                if devices:
+                    self._write_devices_cache(devices)
+                    self._write_meta(
+                        {
+                            "source": "local_toh_db",
+                            "total_devices": len(devices),
+                            "last_synced_at": None,
+                            "last_checked_at": None,
+                            "last_added_count": 0,
+                            "last_updated_count": 0,
+                        }
+                    )
+                    return devices
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
         if self.seed_path and self.seed_path.exists():
             raw = json.loads(self.seed_path.read_text(encoding="utf-8"))
             devices = self.parse_toh_json(raw)

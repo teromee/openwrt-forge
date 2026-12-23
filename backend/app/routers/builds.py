@@ -33,6 +33,7 @@ from app.security import (
     require_operator_auth_or_query,
     verify_ws_operator_auth,
 )
+from app.services.app_settings import AppSettingsService
 from app.services.asu_client import AsuMetadataService, _validate_path_segment, parse_full_target
 from app.services.build_orchestrator import (
     BuildOrchestrator,
@@ -77,21 +78,34 @@ def _get_uci_generator() -> UciGeneratorService:
 
 
 def _get_asu_service() -> AsuMetadataService:
+    app_svc = AppSettingsService(settings)
+    runtime, _ = app_svc.load()
+    mirror_dir, _toh_db_path = app_svc.resolve_paths(runtime)
     return AsuMetadataService(
         cache_dir=settings.asu_cache_dir,
-        base_url=settings.asu_base_url,
-        ttl_seconds=settings.cache_ttl_seconds,
-        downloads_url=settings.openwrt_downloads_url,
+        base_url=runtime.asu_urls[0],
+        ttl_seconds=runtime.cache_ttl_seconds,
+        downloads_url=runtime.package_download_urls[0] if runtime.package_download_urls else "",
+        extra_base_urls=runtime.asu_urls[1:],
+        extra_downloads_urls=runtime.package_download_urls[1:],
+        local_mirror_dir=mirror_dir,
+        source_priority=runtime.source_priority,
+        http_timeout_sec=runtime.http_timeout_seconds,
     )
 
 
 def _get_orchestrator() -> BuildOrchestrator:
+    app_svc = AppSettingsService(settings)
+    runtime, _ = app_svc.load()
     return BuildOrchestrator(
         builds_dir=settings.builds_dir,
-        asu_base_url=settings.asu_base_url,
+        asu_base_url=runtime.asu_urls[0],
         uci_generator=_get_uci_generator(),
         event_hub=build_event_hub,
         asu_metadata=_get_asu_service(),
+        asu_fallback_urls=runtime.asu_urls[1:],
+        source_priority=runtime.source_priority,
+        http_timeout_sec=max(runtime.http_timeout_seconds, 60.0),
     )
 
 
@@ -185,12 +199,16 @@ async def create_build(
 
     if payload.engine == BuildEngine.ASU:
         if payload.run_qemu_preflight:
+            runtime, _ = AppSettingsService(settings).load()
             qemu_orch = QemuOrchestrator(
                 builds_dir=settings.builds_dir,
                 qemu_logs_dir=settings.qemu_logs_dir,
-                asu_base_url=settings.asu_base_url,
+                asu_base_url=runtime.asu_urls[0],
                 qemu_runner_url=settings.qemu_runner_url,
                 event_hub=qemu_event_hub,
+                asu_fallback_urls=runtime.asu_urls[1:],
+                source_priority=runtime.source_priority,
+                http_timeout_sec=max(runtime.http_timeout_seconds, 60.0),
             )
             qemu_run = qemu_orch.create_run_record(db, build.id, QemuRunCreate())
             db.refresh(build)
