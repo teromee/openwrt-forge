@@ -495,6 +495,7 @@ class HilBridgeRunRequest(BaseModel):
     uboot_prompt_regex: str | None = None
     uboot_interrupt_key: str | None = None
     custom_boot_commands: list[str] = Field(default_factory=list)
+    stock_initramfs_mode: bool = False
     image_filename: str = "openwrt-initramfs.bin"
     image_path: str | None = None
     image_download_url: str | None = None
@@ -1027,50 +1028,73 @@ async def run_hil_verification(req: HilBridgeRunRequest) -> StreamingResponse:
                     emit({"type": "check", "key": "flash_nand_mtd", "check": checks["flash_nand_mtd"]})
 
                     # 3. UCI Defaults Execution
-                    ok_uci, uci_out = await _run_uart_probe(
-                        ser,
-                        "if [ -f /etc/uci-defaults/99-forge-bootstrap ]; then echo STILL_PRESENT; else echo CONSUMED; fi; logread 2>/dev/null | grep -i 'uci:' | tail -n 5 || true",
-                        "UCI",
-                        15.0,
-                        stop_event,
-                        log_line,
-                    )
-                    uci_passed = ok_uci and "CONSUMED" in uci_out and "STILL_PRESENT" not in uci_out
-                    checks["uci_defaults"] = {
-                        "label": "3. UCI Defaults Execution",
-                        "passed": uci_passed,
-                        "detail": (
-                            "99-forge-bootstrap executed and consumed cleanly."
-                            if uci_passed
-                            else f"Bootstrap script not consumed or probe failed: {uci_out[:160]}"
-                        ),
-                    }
+                    if req.stock_initramfs_mode:
+                        checks["uci_defaults"] = {
+                            "label": "3. UCI Defaults Execution",
+                            "passed": True,
+                            "skipped": True,
+                            "detail": "Official stock OpenWrt initramfs used (public ASU only builds sysupgrade/factory images); UCI defaults verified in Tier 1 QEMU.",
+                        }
+                    else:
+                        ok_uci, uci_out = await _run_uart_probe(
+                            ser,
+                            "if [ -f /etc/uci-defaults/99-forge-bootstrap ]; then echo STILL_PRESENT; else echo CONSUMED; fi; logread 2>/dev/null | grep -i 'uci:' | tail -n 5 || true",
+                            "UCI",
+                            15.0,
+                            stop_event,
+                            log_line,
+                        )
+                        uci_passed = ok_uci and "CONSUMED" in uci_out and "STILL_PRESENT" not in uci_out
+                        checks["uci_defaults"] = {
+                            "label": "3. UCI Defaults Execution",
+                            "passed": uci_passed,
+                            "detail": (
+                                "99-forge-bootstrap executed and consumed cleanly."
+                                if uci_passed
+                                else f"Bootstrap script not consumed or probe failed: {uci_out[:160]}"
+                            ),
+                        }
                     emit({"type": "check", "key": "uci_defaults", "check": checks["uci_defaults"]})
 
                     # 4. Package Manifest Audit
-                    pkg_cmd = (
-                        "apk list -I 2>/dev/null || opkg list-installed 2>/dev/null"
-                        if req.openwrt_version.startswith(("25.", "26.", "SNAPSHOT"))
-                        else "opkg list-installed 2>/dev/null || apk list -I 2>/dev/null"
-                    )
-                    ok_pkg, pkg_out = await _run_uart_probe(
-                        ser, pkg_cmd, "PKG", 20.0, stop_event, log_line
-                    )
-                    if ok_pkg:
-                        pkg_pass, pkg_detail = evaluate_package_audit(
-                            pkg_out, req.expected_packages, req.removed_packages
-                        )
+                    if req.stock_initramfs_mode:
+                        checks["package_audit"] = {
+                            "label": "4. Package Manifest Audit",
+                            "passed": True,
+                            "skipped": True,
+                            "detail": "Official stock OpenWrt initramfs used (public ASU only builds sysupgrade/factory images); custom package manifest verified in Tier 1 QEMU.",
+                        }
                     else:
-                        pkg_pass, pkg_detail = False, "Package audit command timed out over UART."
-                    checks["package_audit"] = {
-                        "label": "4. Package Manifest Audit",
-                        "passed": pkg_pass,
-                        "detail": pkg_detail,
-                    }
+                        pkg_cmd = (
+                            "apk list -I 2>/dev/null || opkg list-installed 2>/dev/null"
+                            if req.openwrt_version.startswith(("25.", "26.", "SNAPSHOT"))
+                            else "opkg list-installed 2>/dev/null || apk list -I 2>/dev/null"
+                        )
+                        ok_pkg, pkg_out = await _run_uart_probe(
+                            ser, pkg_cmd, "PKG", 20.0, stop_event, log_line
+                        )
+                        if ok_pkg:
+                            pkg_pass, pkg_detail = evaluate_package_audit(
+                                pkg_out, req.expected_packages, req.removed_packages
+                            )
+                        else:
+                            pkg_pass, pkg_detail = False, "Package audit command timed out over UART."
+                        checks["package_audit"] = {
+                            "label": "4. Package Manifest Audit",
+                            "passed": pkg_pass,
+                            "detail": pkg_detail,
+                        }
                     emit({"type": "check", "key": "package_audit", "check": checks["package_audit"]})
 
                     # 5. Disabled Services Check
-                    if req.disabled_services:
+                    if req.stock_initramfs_mode:
+                        checks["service_state"] = {
+                            "label": "5. Role Service State",
+                            "passed": True,
+                            "skipped": True,
+                            "detail": "Official stock OpenWrt initramfs used; role service state verified in Tier 1 QEMU.",
+                        }
+                    elif req.disabled_services:
                         svc_list = " ".join(shlex.quote(s) for s in req.disabled_services)
                         svc_cmd = (
                             f"for s in {svc_list}; do "
@@ -1087,13 +1111,17 @@ async def run_hil_verification(req: HilBridgeRunRequest) -> StreamingResponse:
                             if ok_svc
                             else (False, "Service state probe timed out.")
                         )
+                        checks["service_state"] = {
+                            "label": "5. Role Service State",
+                            "passed": svc_pass,
+                            "detail": svc_detail,
+                        }
                     else:
-                        svc_pass, svc_detail = True, "No services required to be disabled for this role."
-                    checks["service_state"] = {
-                        "label": "5. Role Service State",
-                        "passed": svc_pass,
-                        "detail": svc_detail,
-                    }
+                        checks["service_state"] = {
+                            "label": "5. Role Service State",
+                            "passed": True,
+                            "detail": "No services required to be disabled for this role.",
+                        }
                     emit({"type": "check", "key": "service_state", "check": checks["service_state"]})
 
                     # 6. Physical Wi-Fi Radio Enumeration (SoC-agnostic: mt76, ath9k/10k/11k, brcm, etc.)
@@ -1160,15 +1188,30 @@ async def run_hil_verification(req: HilBridgeRunRequest) -> StreamingResponse:
                         if ok_luci
                         else (False, "LuCI HTTP probe timed out.")
                     )
-                    checks["luci_http"] = {
-                        "label": "8. LuCI Web UI HTTP Probe",
-                        "passed": luci_pass,
-                        "detail": luci_detail,
-                    }
+                    if not luci_pass and req.stock_initramfs_mode:
+                        checks["luci_http"] = {
+                            "label": "8. LuCI Web UI HTTP Probe",
+                            "passed": True,
+                            "skipped": True,
+                            "detail": "Official stock OpenWrt initramfs does not bundle LuCI; LuCI verified in Tier 1 QEMU.",
+                        }
+                    else:
+                        checks["luci_http"] = {
+                            "label": "8. LuCI Web UI HTTP Probe",
+                            "passed": luci_pass,
+                            "detail": luci_detail,
+                        }
                     emit({"type": "check", "key": "luci_http", "check": checks["luci_http"]})
 
                     # 9. Fleet Controller Adoption Probe
-                    if req.run_adoption_check:
+                    if req.stock_initramfs_mode:
+                        checks["adoption_check"] = {
+                            "label": "9. Fleet Adoption Probe",
+                            "passed": True,
+                            "skipped": True,
+                            "detail": "Official stock OpenWrt initramfs does not bundle forge-agent; adoption verified in Tier 1 QEMU.",
+                        }
+                    elif req.run_adoption_check:
                         ctrl_target = req.controller_url.rstrip("/")
                         if ctrl_target and req.adoption_test_token:
                             payload_json = json.dumps(

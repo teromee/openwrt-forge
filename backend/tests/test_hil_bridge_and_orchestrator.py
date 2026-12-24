@@ -1137,3 +1137,144 @@ def test_cp210x_port_detection_priority_sorting_and_by_id_validation(
         serial_port=by_id_sample,
     )
     assert bench_payload.serial_port == by_id_sample
+
+
+@pytest.mark.asyncio
+async def test_hil_orchestrator_falls_back_to_official_initramfs_when_asu_omits_it(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "hil_fallback.db"
+    engine = create_db_engine(f"sqlite:///{db_path}")
+    init_db(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    stock_bytes = b"OFFICIAL-OPENWRT-25.12.7-CUDY-WR3000S-V1-INITRAMFS" * 16
+    stock_sha = hashlib.sha256(stock_bytes).hexdigest()
+
+    with session_factory() as db:
+        build = FirmwareBuild(
+            openwrt_version="25.12.7",
+            target="mediatek/filogic",
+            profile="cudy_wr3000s-v1",
+            role="router",
+            engine=BuildEngine.ASU.value,
+            status="succeeded",
+            resolved_packages_json=["luci"],
+        )
+        bench = HilBench(
+            name="Cudy Fallback Test Bench",
+            hardware_target="mediatek/filogic",
+            hardware_profile="cudy_wr3000s-v1",
+            board_model="Cudy WR3000S v1",
+            serial_port="COM4",
+            baud_rate=115200,
+            tftp_bind_ip="192.168.1.88",
+            uboot_load_addr="0x46000000",
+            power_control_type="manual",
+            status="idle",
+        )
+        db.add(build)
+        db.add(bench)
+        db.commit()
+        build_id = build.id
+        bench_id = bench.id
+
+    captured_bridge_payload: dict[str, Any] = {}
+
+    def asu_and_dl_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and url.endswith("/api/v1/build"):
+            # Realistic public ASU response: only squashfs-sysupgrade, no initramfs
+            return httpx.Response(
+                200,
+                json={
+                    "bin_dir": "abc123",
+                    "images": [
+                        {
+                            "filesystem": "squashfs",
+                            "name": "openwrt-25.12.7-abc123-mediatek-filogic-cudy_wr3000s-v1-squashfs-sysupgrade.bin",
+                            "type": "sysupgrade",
+                            "sha256": "0" * 64,
+                        }
+                    ],
+                },
+            )
+        if url == "http://downloads.local/releases/25.12.7/targets/mediatek/filogic/profiles.json":
+            return httpx.Response(
+                200,
+                json={
+                    "profiles": {
+                        "cudy_wr3000s-v1": {
+                            "images": [
+                                {
+                                    "filesystem": "initramfs",
+                                    "name": "openwrt-25.12.7-mediatek-filogic-cudy_wr3000s-v1-initramfs-kernel.bin",
+                                    "sha256": stock_sha,
+                                    "type": "kernel",
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        if url.endswith("openwrt-25.12.7-mediatek-filogic-cudy_wr3000s-v1-initramfs-kernel.bin"):
+            return httpx.Response(200, content=stock_bytes)
+        return httpx.Response(404)
+
+    def bridge_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/runs":
+            captured_bridge_payload.update(json.loads(request.content.decode()))
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/x-ndjson"},
+                content=(
+                    json.dumps(
+                        {
+                            "type": "completed",
+                            "status": "passed",
+                            "boot_duration_sec": 12.0,
+                            "checks": {"uboot_tftp_boot": {"label": "1. Boot", "passed": True, "detail": "OK"}},
+                        }
+                    )
+                    + "\n"
+                ).encode(),
+            )
+        return httpx.Response(404)
+
+    orchestrator = HilOrchestrator(
+        builds_dir=tmp_path / "builds",
+        hil_logs_dir=tmp_path / "hil-logs",
+        asu_base_url="http://asu.local",
+        downloads_base_url="http://downloads.local",
+        hil_bridge_url="http://bridge.local:8003",
+        event_hub=HilEventHub(),
+        poll_interval_sec=0.01,
+    )
+
+    with session_factory() as db:
+        run = orchestrator.create_run_record(
+            db,
+            build_id,
+            HilRunCreate(bench_id=bench_id, boot_mode=HilBootMode.INITRAMFS_RAM_ONLY),
+        )
+        run_id = run.id
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(asu_and_dl_handler)) as asu_client,
+        httpx.AsyncClient(transport=httpx.MockTransport(bridge_handler)) as bridge_client,
+    ):
+        await orchestrator.execute_hil_run(
+            run_id,
+            session_factory,
+            asu_http_client=asu_client,
+            bridge_http_client=bridge_client,
+        )
+
+    assert captured_bridge_payload["stock_initramfs_mode"] is True
+    assert captured_bridge_payload["image_sha256"] == stock_sha
+    assert captured_bridge_payload["image_filename"] == "hil-initramfs-stock-cudy_wr3000s-v1.bin"
+
+    with session_factory() as db:
+        finished = db.get(HilRun, run_id)
+        assert finished is not None
+        assert finished.status == HilRunStatus.PASSED.value

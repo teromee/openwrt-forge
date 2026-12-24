@@ -64,6 +64,8 @@ def get_hil_orchestrator() -> HilOrchestrator:
         image_callback_url=settings.hil_image_callback_url,
         event_hub=hil_event_hub,
         asu_fallback_urls=runtime.asu_urls[1:],
+        downloads_base_url=runtime.package_download_urls[0],
+        downloads_fallback_urls=runtime.package_download_urls[1:],
         source_priority=runtime.source_priority,
         http_timeout_sec=max(runtime.http_timeout_seconds, 60.0),
     )

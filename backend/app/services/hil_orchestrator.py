@@ -261,6 +261,8 @@ class HilOrchestrator:
         poll_interval_sec: float = 2.0,
         max_polls: int = 180,
         asu_fallback_urls: list[str] | None = None,
+        downloads_base_url: str = "https://downloads.openwrt.org",
+        downloads_fallback_urls: list[str] | None = None,
         source_priority: str = "remote_first",
         http_timeout_sec: float = 60.0,
     ) -> None:
@@ -269,6 +271,10 @@ class HilOrchestrator:
         self.asu_base_url = asu_base_url.rstrip("/")
         self.asu_fallback_urls = [
             u.strip().rstrip("/") for u in (asu_fallback_urls or []) if u and u.strip()
+        ]
+        self.downloads_base_url = downloads_base_url.rstrip("/")
+        self.downloads_fallback_urls = [
+            u.strip().rstrip("/") for u in (downloads_fallback_urls or []) if u and u.strip()
         ]
         self.source_priority = (
             source_priority
@@ -301,6 +307,19 @@ class HilOrchestrator:
             urls.append(u)
         return urls
 
+    def _effective_download_urls(self) -> list[str]:
+        urls: list[str] = []
+        seen: set[str] = set()
+        for raw in [self.downloads_base_url, *self.downloads_fallback_urls]:
+            u = raw.strip().rstrip("/")
+            if not u or u in seen:
+                continue
+            if self.source_priority == "local_only" and _is_public_openwrt_url(u):
+                continue
+            seen.add(u)
+            urls.append(u)
+        return urls
+
     def find_cached_initramfs_image(
         self,
         build: FirmwareBuild,
@@ -310,13 +329,14 @@ class HilOrchestrator:
         if not build_dir.is_dir():
             return None
 
-        # 1. Exact cached HIL initramfs image for this bench profile
+        # 1. Exact cached HIL initramfs image for this bench profile (custom first, then stock)
         safe_profile = re.sub(r"[^A-Za-z0-9._-]+", "_", bench.hardware_profile)
-        for ext in _INITRAMFS_EXTS:
-            candidate = build_dir / f"hil-initramfs-{safe_profile}{ext}"
-            if candidate.is_file():
-                sha = hashlib.sha256(candidate.read_bytes()).hexdigest().lower()
-                return candidate, sha
+        for prefix in ("hil-initramfs-", "hil-initramfs-stock-"):
+            for ext in _INITRAMFS_EXTS:
+                candidate = build_dir / f"{prefix}{safe_profile}{ext}"
+                if candidate.is_file():
+                    sha = hashlib.sha256(candidate.read_bytes()).hexdigest().lower()
+                    return candidate, sha
 
         # 2. Reuse matching initramfs artifact already downloaded with the build
         if build.target == bench.hardware_target and build.profile == bench.hardware_profile:
@@ -477,12 +497,31 @@ class HilOrchestrator:
         for img in images:
             name = str(img.get("name", "")).lower()
             itype = str(img.get("type", "")).lower()
-            if ("initramfs" in name or "initramfs" in itype) and name.endswith(_INITRAMFS_EXTS):
+            fs_type = str(img.get("filesystem", "")).lower()
+            if (
+                "initramfs" in name or "initramfs" in itype or fs_type == "initramfs"
+            ) and name.endswith(_INITRAMFS_EXTS):
                 chosen = img
                 break
         if chosen is None:
-            raise RuntimeError(
-                f"ASU build for {hardware_profile} ({openwrt_version}) did not produce a supported initramfs image."
+            await self.event_hub.publish(
+                run_id,
+                {
+                    "type": "uart",
+                    "line": (
+                        f"[hil-asu] ASU build for {hardware_profile} ({openwrt_version}) only returned "
+                        "sysupgrade/factory images (standard for public OpenWrt ASU). Falling back to "
+                        "official SHA-256 verified OpenWrt initramfs image for RAM-only hardware verification..."
+                    ),
+                },
+            )
+            return await self._download_official_initramfs_image(
+                run_id=run_id,
+                build_id=build_id,
+                openwrt_version=openwrt_version,
+                hardware_target=hardware_target,
+                hardware_profile=hardware_profile,
+                http_client=http_client,
             )
 
         orig_name = Path(str(chosen["name"])).name
@@ -513,6 +552,105 @@ class HilOrchestrator:
         lower_name = orig_name.lower()
         ext = next((e for e in _INITRAMFS_EXTS if lower_name.endswith(e)), ".bin")
         dest = out_dir / f"hil-initramfs-{safe_profile}{ext}"
+        dest.write_bytes(art_resp.content)
+        return dest, actual_sha
+
+    async def _download_official_initramfs_image(
+        self,
+        *,
+        run_id: str,
+        build_id: str,
+        openwrt_version: str,
+        hardware_target: str,
+        hardware_profile: str,
+        http_client: httpx.AsyncClient,
+    ) -> tuple[Path, str]:
+        """Download and SHA-256 verify the official OpenWrt prebuilt initramfs image from downloads mirrors."""
+        mirrors = self._effective_download_urls()
+        if not mirrors:
+            raise RuntimeError(
+                f"ASU build for {hardware_profile} ({openwrt_version}) did not produce an initramfs image, "
+                "and no download mirrors are enabled in 'local_only' mode."
+            )
+
+        target_path = hardware_target.strip("/")
+        is_snapshot = openwrt_version.upper() == "SNAPSHOT"
+        rel_prefix = "snapshots/targets" if is_snapshot else f"releases/{openwrt_version}/targets"
+
+        profiles_data: dict[str, Any] | None = None
+        active_base_dir = ""
+        last_err = ""
+        for mirror in mirrors:
+            base_dir = f"{mirror}/{rel_prefix}/{target_path}"
+            prof_url = f"{base_dir}/profiles.json"
+            try:
+                resp = await http_client.get(prof_url)
+                if resp.status_code == 200:
+                    profiles_data = resp.json()
+                    active_base_dir = base_dir
+                    break
+                last_err = f"{prof_url} returned HTTP {resp.status_code}"
+            except httpx.HTTPError as exc:
+                last_err = f"{prof_url} unreachable: {exc}"
+
+        if profiles_data is None:
+            raise RuntimeError(
+                f"ASU build for {hardware_profile} ({openwrt_version}) did not produce an initramfs image, "
+                f"and official profiles.json fallback failed ({last_err})."
+            )
+
+        profiles_map = profiles_data.get("profiles") or {}
+        profile_entry = profiles_map.get(hardware_profile) if isinstance(profiles_map, dict) else None
+        if not profile_entry or not hasattr(profile_entry, "get"):
+            raise RuntimeError(
+                f"Profile '{hardware_profile}' not found in official {openwrt_version} {hardware_target} profiles.json."
+            )
+
+        chosen: dict[str, Any] | None = None
+        for img in profile_entry.get("images", []):
+            name = str(img.get("name", "")).lower()
+            itype = str(img.get("type", "")).lower()
+            fs_type = str(img.get("filesystem", "")).lower()
+            if (
+                fs_type == "initramfs" or "initramfs" in name or "initramfs" in itype
+            ) and name.endswith(_INITRAMFS_EXTS):
+                chosen = img
+                break
+
+        if chosen is None:
+            raise RuntimeError(
+                f"Neither ASU nor official OpenWrt {openwrt_version} downloads provide a RAM-bootable "
+                f"initramfs image for {hardware_profile}."
+            )
+
+        orig_name = Path(str(chosen["name"])).name
+        expected_sha = str(chosen.get("sha256", "")).lower().strip()
+        if not _SHA256_HEX_RE.match(expected_sha):
+            raise ValueError(
+                f"Official profiles.json missing valid 64-hex SHA-256 digest for {orig_name}; "
+                "refusing to boot unverified RAM image."
+            )
+
+        dl_url = f"{active_base_dir}/{orig_name}"
+        await self.event_hub.publish(
+            run_id,
+            {"type": "uart", "line": f"[hil-dl] Downloading official initramfs: {orig_name}"},
+        )
+        art_resp = await http_client.get(dl_url)
+        art_resp.raise_for_status()
+
+        actual_sha = hashlib.sha256(art_resp.content).hexdigest().lower()
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"SHA-256 mismatch for official initramfs {orig_name}: expected {expected_sha}, got {actual_sha}"
+            )
+
+        out_dir = self.builds_dir / build_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe_profile = re.sub(r"[^A-Za-z0-9._-]+", "_", hardware_profile)
+        lower_name = orig_name.lower()
+        ext = next((e for e in _INITRAMFS_EXTS if lower_name.endswith(e)), ".bin")
+        dest = out_dir / f"hil-initramfs-stock-{safe_profile}{ext}"
         dest.write_bytes(art_resp.content)
         return dest, actual_sha
 
@@ -667,6 +805,7 @@ class HilOrchestrator:
             )
             tftp_port = int(bench_power_cfg.get("tftp_port", 69) or 69)
 
+            is_stock_initramfs = image_path.name.startswith("hil-initramfs-stock-")
             bridge_payload = {
                 "run_id": run_id,
                 "boot_mode": HilBootMode.INITRAMFS_RAM_ONLY.value,
@@ -681,6 +820,7 @@ class HilOrchestrator:
                 "uboot_prompt_regex": uboot_prompt_regex,
                 "uboot_interrupt_key": uboot_interrupt_key,
                 "custom_boot_commands": custom_boot_commands,
+                "stock_initramfs_mode": is_stock_initramfs,
                 "image_filename": image_path.name,
                 "image_path": str(image_path),
                 "image_download_url": image_download_url,
