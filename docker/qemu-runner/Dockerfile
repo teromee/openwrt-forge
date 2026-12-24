@@ -21,7 +21,7 @@ RUN pip3 install --no-cache-dir --break-system-packages \
 
 WORKDIR /app
 COPY runner.py entrypoint.sh ./
-RUN chmod +x /app/entrypoint.sh
+RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 
 EXPOSE 8001
 
