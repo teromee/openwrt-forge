@@ -925,13 +925,42 @@ async def run_hil_verification(req: HilBridgeRunRequest) -> StreamingResponse:
                         boot_command=cfg_boot_cmd,
                         custom_boot_commands=cfg_custom_cmds,
                     )
-                    for cmd in tftp_cmds:
+                    for idx, cmd in enumerate(tftp_cmds):
                         refusal = is_dangerous_uart_command(cmd)
                         if refusal is not None:
                             raise RuntimeError(f"Blocked unsafe bootloader command '{cmd}': {refusal}")
                         log_line(f"[hil-{cfg_btype}] >> {cmd}")
                         await asyncio.to_thread(ser.write, f"{cmd}\n".encode("ascii"))
-                        await asyncio.sleep(0.25)
+
+                        is_last_cmd = idx == len(tftp_cmds) - 1
+                        if not is_last_cmd:
+                            cmd_lower = cmd.lower()
+                            is_transfer = any(
+                                tok in cmd_lower for tok in ("tftp", "load ", "loadb", "loady", "dhcp")
+                            )
+                            wait_sec = 90.0 if is_transfer else 10.0
+                            got_next_prompt, cmd_out = await _read_until(
+                                ser,
+                                lambda b: bool(prompt_re.search(b)),
+                                timeout_sec=wait_sec,
+                                stop_event=stop_event,
+                                on_line=log_line,
+                            )
+                            if stop_event.is_set():
+                                emit({"type": "completed", "status": "stopped", "checks": checks})
+                                return
+                            if is_transfer and (
+                                "Retry count exceeded" in cmd_out or "TFTP error:" in cmd_out
+                            ):
+                                raise RuntimeError(
+                                    f"TFTP transfer failed during '{cmd}'. Check Ethernet cable, static host IP "
+                                    f"{req.tftp_bind_ip}, and firewall UDP port {req.tftp_port}."
+                                )
+                            if not got_next_prompt:
+                                raise RuntimeError(
+                                    f"Timed out waiting for {cfg_btype.upper()} prompt after '{cmd}'."
+                                )
+                            await asyncio.sleep(0.1)
 
                     emit(
                         {
