@@ -337,7 +337,12 @@ class BuildOrchestrator:
             report["current_stage"] = stage
             report["progress_pct"] = progress_pct
             logs = list(report.get("build_logs", []))
-            logs.append(f"[{datetime.now(UTC).strftime('%H:%M:%S')}] {message}")
+            pct_prefix = (
+                f"[{progress_pct}%] "
+                if status != BuildStatus.FAILED.value and not message.startswith("[")
+                else ""
+            )
+            logs.append(f"[{datetime.now(UTC).strftime('%H:%M:%S')}] {pct_prefix}{message}")
             report["build_logs"] = logs[-50:]
             if build_error is not None:
                 report["build_error"] = build_error
@@ -345,6 +350,53 @@ class BuildOrchestrator:
                 report.update(extra_report)
             build.conflict_report_json = report
             db.commit()
+
+    @staticmethod
+    def _format_asu_progress(
+        data: dict[str, Any],
+        poll_count: int,
+        elapsed_sec: float,
+        last_pct: int,
+    ) -> tuple[int, str]:
+        """Convert ASU poll payload into a monotonic estimated percentage and readable log line."""
+        raw_status = str(data.get("imagebuilder_status") or "").strip().lower()
+        raw_detail = str(data.get("detail") or "").strip()
+        queue_pos = data.get("queue_position")
+
+        stage_map: list[tuple[tuple[str, ...], int, int, str]] = [
+            (("container_setup", "setup"), 26, 32, "Preparing ASU build container"),
+            (("download_imagebuilder", "download"), 30, 38, "Downloading OpenWrt ImageBuilder"),
+            (("unpack_imagebuilder", "unpack"), 36, 42, "Unpacking OpenWrt ImageBuilder"),
+            (("validate_revision", "validate_manifest"), 40, 46, "Validating target & package manifest"),
+            (("collect_packages", "calculate_packages_hash", "packages"), 44, 52, "Resolving & hashing packages"),
+            (("building_image", "build_image", "building"), 50, 68, "Building OpenWrt image on ASU"),
+            (("sign", "checksum", "finalize"), 64, 69, "Finalizing & checksumming images"),
+        ]
+
+        elapsed_int = max(1, int(round(elapsed_sec)))
+        elapsed_label = f"{elapsed_int}s elapsed"
+
+        if isinstance(queue_pos, int) and queue_pos > 0:
+            pct = max(last_pct, min(26, 20 + poll_count))
+            return pct, f"Waiting in ASU build queue (position #{queue_pos}, est.) — {elapsed_label}"
+
+        status_text = raw_status or raw_detail.lower()
+        for tokens, floor_pct, ceil_pct, label in stage_map:
+            if any(tok in status_text for tok in tokens):
+                span = max(1, ceil_pct - floor_pct)
+                est_pct = min(ceil_pct, floor_pct + min(span, poll_count * 2))
+                pct = max(last_pct, est_pct)
+                suffix = f" ({raw_status})" if raw_status else ""
+                return pct, f"{label}{suffix} (est.) — {elapsed_label}"
+
+        smooth_pct = min(68, 22 + int(poll_count * 5))
+        pct = max(last_pct, smooth_pct)
+        phase_hint = "Building OpenWrt image on ASU"
+        if raw_detail and raw_detail.lower() not in ("started", "init", "building"):
+            phase_hint = raw_detail
+        elif raw_detail.lower() == "started":
+            phase_hint = "Building OpenWrt image on ASU (started)"
+        return pct, f"{phase_hint} (est.) — {elapsed_label}"
 
     async def execute_asu_build(
         self,
@@ -455,18 +507,21 @@ class BuildOrchestrator:
             )
 
             poll_count = 0
+            last_pct = 20
+            build_started_at = asyncio.get_running_loop().time()
             while response.status_code == 202:
                 poll_count += 1
                 if poll_count > self.max_polls:
                     raise TimeoutError("Timed out waiting for OpenWrt ASU build to finish.")
-                detail = data.get("detail") or data.get("imagebuilder_status") or "Building OpenWrt image on ASU..."
-                pct = min(68, 22 + poll_count * 6)
+                elapsed_sec = asyncio.get_running_loop().time() - build_started_at
+                pct, msg = self._format_asu_progress(data, poll_count, elapsed_sec, last_pct)
+                last_pct = pct
                 self._record_progress(
                     session_factory,
                     build_id,
                     stage="building",
                     progress_pct=pct,
-                    message=f"ASU status: {detail}",
+                    message=msg,
                 )
                 await self.event_hub.publish(
                     build_id,
@@ -475,7 +530,7 @@ class BuildOrchestrator:
                         "status": BuildStatus.BUILDING.value,
                         "stage": "building",
                         "progress_pct": pct,
-                        "message": f"ASU status: {detail}",
+                        "message": msg,
                     },
                 )
                 await asyncio.sleep(self.poll_interval_sec)

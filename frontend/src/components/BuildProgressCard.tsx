@@ -1,5 +1,5 @@
 import { CheckCircle2, Copy, Download, Loader2, Play, RotateCcw, Terminal, XCircle } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { buildArtifactUrl, buildWsUrl, getBuild, startQemuVerify } from "../api/client";
 import type { BuildArtifact, FirmwareBuild } from "../types/forge";
 import { copyToClipboard } from "../utils/clipboard";
@@ -47,6 +47,13 @@ export function BuildProgressCard({ build, onUpdated }: Props) {
   const [qemuRunId, setQemuRunId] = useState<string | null>(build.qemu_run_id);
   const [showQemuModal, setShowQemuModal] = useState(false);
   const [startingQemu, setStartingQemu] = useState(false);
+  const logContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (logContainerRef.current) {
+      logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
+    }
+  }, [logs]);
 
   useEffect(() => {
     setStatus(build.status);
@@ -75,7 +82,15 @@ export function BuildProgressCard({ build, onUpdated }: Props) {
         if (Array.isArray(msg.logs) && msg.logs.length > 0) {
           setLogs(msg.logs);
         } else if (msg.message) {
-          setLogs((prev) => [...prev.slice(-49), msg.message]);
+          const ts = new Date().toISOString().slice(11, 19);
+          const rawMsg = String(msg.message);
+          const pctLabel =
+            typeof msg.progress_pct === "number" &&
+            msg.status !== "failed" &&
+            !rawMsg.startsWith("[")
+              ? `[${msg.progress_pct}%] `
+              : "";
+          setLogs((prev) => [...prev.slice(-49), `[${ts}] ${pctLabel}${rawMsg}`]);
         }
         if (Array.isArray(msg.artifacts) && msg.artifacts.length > 0) {
           setArtifacts(msg.artifacts);
@@ -193,7 +208,10 @@ export function BuildProgressCard({ build, onUpdated }: Props) {
 
       {/* Live Build Log */}
       {logs.length > 0 && (
-        <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
+        <div
+          ref={logContainerRef}
+          className="max-h-36 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300"
+        >
           {logs.map((line, i) => (
             <div key={i}>{line}</div>
           ))}

@@ -205,3 +205,37 @@ async def test_execute_asu_build_fails_when_zero_images_returned(tmp_path: Path)
             assert "without returning any downloadable" in refreshed.conflict_report_json["build_error"]
     finally:
         engine.dispose()
+
+
+def test_format_asu_progress_reports_estimated_percentages() -> None:
+    p1, m1 = BuildOrchestrator._format_asu_progress(
+        {"queue_position": 2, "detail": "queued"}, poll_count=1, elapsed_sec=2.0, last_pct=20
+    )
+    assert 20 <= p1 <= 26
+    assert "position #2" in m1
+    assert "2s elapsed" in m1
+
+    p2, m2 = BuildOrchestrator._format_asu_progress(
+        {"imagebuilder_status": "container_setup", "detail": "started"},
+        poll_count=2,
+        elapsed_sec=6.0,
+        last_pct=p1,
+    )
+    assert p2 >= p1
+    assert "container_setup" in m2
+    assert "est." in m2
+
+    p3, m3 = BuildOrchestrator._format_asu_progress(
+        {"detail": "started"}, poll_count=5, elapsed_sec=18.0, last_pct=p2
+    )
+    assert p3 >= p2
+    assert p3 <= 68
+    assert "18s elapsed" in m3
+
+    p4, m4 = BuildOrchestrator._format_asu_progress(
+        {"imagebuilder_status": "building_image"}, poll_count=7, elapsed_sec=26.0, last_pct=p3
+    )
+    assert p4 >= p3
+    assert p4 <= 68
+    assert "building_image" in m4
+
