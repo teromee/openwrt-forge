@@ -130,7 +130,34 @@ cp .env.example .env   # Set FORGE_OPERATOR_API_KEY before starting
 docker compose up -d --build
 ```
 
-> **Security & Network Exposure**: By default, management ports (`3000`, `8000`, `8085`, `8002`) bind to `127.0.0.1` only and `FORGE_REQUIRE_OPERATOR_AUTH=true` requires `FORGE_OPERATOR_API_KEY` across management API/WebSocket routes (enter it in the Web UI sidebar's **Operator Auth (Session)** box and pass `FORGE_OPERATOR_API_KEY` to MCP). To accept device check-ins from physical LAN routers without exposing operator routes, enable the `fleet-ingress` profile (`docker compose --profile fleet-ingress up -d`), which routes only `/api/v1/health` and `/api/v1/agent/*`.
+> **Security & Network Exposure**: By default, management ports (`3000`, `8000`, `8085`, `8002`) bind to `127.0.0.1` only and `FORGE_REQUIRE_OPERATOR_AUTH=true` requires `FORGE_OPERATOR_API_KEY` across management API/WebSocket routes. To accept device check-ins from physical LAN routers without exposing operator routes, enable the `fleet-ingress` profile (`docker compose --profile fleet-ingress up -d`), which routes only `/api/v1/health` and `/api/v1/agent/*`.
+
+### Operator Authentication Token (`FORGE_OPERATOR_API_KEY`)
+
+When `FORGE_REQUIRE_OPERATOR_AUTH=true` (the default in `.env.example`), the API returns **`401 Unauthorized`** on management endpoints until you provide a matching key. The Web UI stores this key in browser **`sessionStorage` only**, so it clears every time you close the tab—if the sidebar/views look empty or broken in a new tab, enter your key in **Operator Auth (Session)** and click **Save / Apply**.
+
+There is no special token format or built-in generator; any strong random string works:
+
+```bash
+# Linux / macOS
+openssl rand -hex 32
+
+# Cross-platform (Python)
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+```powershell
+# Windows PowerShell
+[Convert]::ToBase64String((1..32 | ForEach-Object { Get-Random -Maximum 256 }))
+```
+
+1. Set `FORGE_OPERATOR_API_KEY=<paste-generated-key>` in `.env` and restart (`docker compose up -d`).
+2. Paste that exact key into the Web UI sidebar under **Operator Auth (Session)** → **Save / Apply** (and pass the same value as `FORGE_OPERATOR_API_KEY` to MCP).
+3. **Local-only shortcut (optional):** If you are only running on your own machine with the default `127.0.0.1` bindings, you can disable auth in `.env` and restart:
+   ```env
+   FORGE_REQUIRE_OPERATOR_AUTH=false
+   FORGE_OPERATOR_API_KEY=
+   ```
 
 ### Services & Endpoints
 
