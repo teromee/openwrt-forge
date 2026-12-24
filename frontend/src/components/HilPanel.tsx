@@ -431,11 +431,11 @@ export function HilPanel({ builds, onChanged }: Props) {
                 ) : (
                   <AlertTriangle className="h-3 w-3" />
                 )}
-                {bridge?.online ? "Bridge Online" : "Bridge Offline (Run on Host)"}
+                {bridge?.online ? "Bridge Online" : "Bridge Offline"}
               </span>
             </div>
             <p className="mt-1 text-xs text-slate-400">
-              Endpoint: <span className="font-mono text-slate-300">{bridge?.bridge_url ?? "http://host.docker.internal:8003"}</span>
+              Endpoint: <span className="font-mono text-slate-300">{bridge?.bridge_url ?? "http://hil-bridge:8003"}</span>
               {bridge?.serial_ports?.length
                 ? ` • ${bridge.serial_ports.length} USB-to-TTL serial port(s) detected`
                 : " • No USB-to-TTL serial ports reported yet"}

@@ -11,8 +11,18 @@ from sqlalchemy.orm import Session
 
 from app.db.models import AdoptionEvent, Device, Site
 from app.db.session import get_db
-from app.schemas.sites import SiteCreate, SiteCreateResponse, SiteRead, SiteUpdate
-from app.security import require_operator_auth
+from app.schemas.sites import (
+    SiteCreate,
+    SiteCreateResponse,
+    SiteRead,
+    SiteTokenResponse,
+    SiteUpdate,
+)
+from app.security import (
+    decrypt_secret_at_rest,
+    encrypt_secret_at_rest,
+    require_operator_auth,
+)
 
 router = APIRouter(
     prefix="/api/v1/sites",
@@ -43,6 +53,7 @@ def create_site(
         country_code=payload.country_code.upper(),
         controller_url=payload.controller_url.rstrip("/"),
         enrollment_token=None,
+        enrollment_token_enc=encrypt_secret_at_rest(raw_token),
         enrollment_token_hash=_hash_token(raw_token),
         auto_adopt=payload.auto_adopt,
     )
@@ -66,6 +77,39 @@ def create_site(
         auto_adopt=site.auto_adopt,
         created_at=site.created_at,
         enrollment_token=raw_token,
+    )
+
+
+@router.get("/{site_id}/enrollment-token", response_model=SiteTokenResponse)
+def get_site_enrollment_token(
+    site_id: str,
+    db: Annotated[Session, Depends(get_db)],
+) -> SiteTokenResponse:
+    site = db.get(Site, site_id)
+    if site is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Site not found")
+    if not site.enrollment_token_enc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "This site's enrollment token was created before encrypted auto-fill was enabled. "
+                "Click 'Rotate Token' once on the site card under Sites & Adoption to store a retrievable token."
+            ),
+        )
+    try:
+        plaintext = decrypt_secret_at_rest(site.enrollment_token_enc)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Could not decrypt this site's stored enrollment token "
+                "(encryption key changed or payload corrupted). Rotate the site token once to regenerate it."
+            ),
+        ) from exc
+    return SiteTokenResponse(
+        site_id=site.id,
+        name=site.name,
+        enrollment_token=plaintext,
     )
 
 
@@ -113,6 +157,7 @@ def rotate_site_token(
 
     raw_token = secrets.token_urlsafe(24)
     site.enrollment_token = None
+    site.enrollment_token_enc = encrypt_secret_at_rest(raw_token)
     site.enrollment_token_hash = _hash_token(raw_token)
     db.commit()
     db.refresh(site)

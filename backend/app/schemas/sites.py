@@ -35,3 +35,9 @@ class SiteRead(BaseModel):
 
 class SiteCreateResponse(SiteRead):
     enrollment_token: str
+
+
+class SiteTokenResponse(BaseModel):
+    site_id: str
+    name: str
+    enrollment_token: str

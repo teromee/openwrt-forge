@@ -255,6 +255,14 @@ export function rotateSiteToken(siteId: string): Promise<SiteCreateResponse> {
   );
 }
 
+export function getSiteEnrollmentToken(
+  siteId: string
+): Promise<{ site_id: string; name: string; enrollment_token: string }> {
+  return apiJson<{ site_id: string; name: string; enrollment_token: string }>(
+    `/api/v1/sites/${encodeURIComponent(siteId)}/enrollment-token`
+  );
+}
+
 export function deleteSite(siteId: string): Promise<void> {
   return apiJson<void>(`/api/v1/sites/${encodeURIComponent(siteId)}`, { method: "DELETE" });
 }

@@ -18,6 +18,7 @@ import {
   getHealth,
   getOperatorApiKey,
   getRoles,
+  getSiteEnrollmentToken,
   listBuilds,
   listDevices,
   listFleetEvents,
@@ -197,9 +198,20 @@ export function App() {
       countryCode: site.country_code,
       timezone: site.timezone,
       autoAdopt: site.auto_adopt,
-      enrollmentToken: token ?? prev.enrollmentToken,
+      enrollmentToken: token ?? "",
     }));
     setTab("builder");
+    if (!token) {
+      getSiteEnrollmentToken(site.id)
+        .then((res) => {
+          setDraft((prev) =>
+            prev.siteId === site.id ? { ...prev, enrollmentToken: res.enrollment_token } : prev
+          );
+        })
+        .catch(() => {
+          // Step 4 / AdvancedBuilder will display an actionable message if this is a legacy site
+        });
+    }
   }
 
   function handleResetWizard() {

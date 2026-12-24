@@ -247,7 +247,7 @@ export function SitesPanel({
             {revealedToken && (
               <div className="mt-4 rounded-lg border border-emerald-500/40 bg-emerald-950/30 p-3.5 text-xs">
                 <div className="font-semibold text-emerald-300">
-                  Enrollment token for &ldquo;{revealedToken.name}&rdquo; (copy now — shown once):
+                  Enrollment token for &ldquo;{revealedToken.name}&rdquo; (encrypted at rest — auto-fills in Builder Step 4):
                 </div>
                 <div className="mt-2 flex flex-wrap items-center gap-2">
                   <code className="flex-1 rounded bg-slate-950 px-2.5 py-1.5 font-mono text-emerald-200">

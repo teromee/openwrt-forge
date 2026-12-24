@@ -27,7 +27,14 @@ Host-native FastAPI daemon (`:8003`) that connects the Dockerized OpenWrt Forge 
 3. **Ethernet TFTP Host IP**: Set a static IP on the host Ethernet NIC connected to a LAN port of the target hardware (e.g. `192.168.1.88/24`) and allow inbound UDP port `69` in your host firewall.
 4. **Automatic Storage Detection**: Read-only storage checks inspect both `/proc/mtd` (SPI-NAND, SPI-NOR, raw NAND — including late-2025 `F50L1G41LC` SPI-NAND detection) and `/proc/partitions` (eMMC/SD/NVMe on SBCs and Rockchip/x86 targets).
 
-## Running on the Host (Windows / Linux / macOS)
+## Running with Docker Compose (Default)
+
+`hil-bridge` is integrated directly into the root `docker-compose.yml` (`openwrt-forge-hil-bridge`, sharing `forge_data:/data:ro`) and starts automatically with `docker compose up -d`. The `api` container connects to `http://hil-bridge:8003` by default.
+
+- **Linux**: Uncomment `devices: ["${FORGE_HIL_SERIAL_DEVICE:-/dev/ttyUSB0}:/dev/ttyUSB0"]` under `hil-bridge` in `docker-compose.yml` (or set it in a `docker-compose.override.yml`) so the container sees your USB-to-TTL dongle.
+- **Windows / macOS Docker Desktop**: Containers cannot directly see host `COMx` ports. Either attach your CP210x dongle into WSL2 using `usbipd-win`, **or** keep running the host-native bridge below and set `FORGE_HIL_BRIDGE_URL=http://host.docker.internal:8003` in `.env`.
+
+## Running Natively on the Host (Windows / Linux / macOS)
 
 ```bash
 cd hil-bridge

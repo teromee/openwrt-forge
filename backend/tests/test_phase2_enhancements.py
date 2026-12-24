@@ -302,3 +302,74 @@ def test_artifact_matches_selected_image_types() -> None:
     assert artifact_matches_selected_types("openwrt-x86-64-generic-squashfs-combined.img.gz", "combined", ["ext4"]) is False
     assert artifact_matches_selected_types("openwrt-x86-64-generic-squashfs-combined.img.gz", "combined", ["squashfs", "sysupgrade"]) is True
     assert artifact_matches_selected_types("any-image.bin", "factory", []) is True
+
+
+def test_site_enrollment_token_encrypted_autofill_endpoint(tmp_path: Path) -> None:
+    from app.db.models import Site
+
+    engine = create_db_engine(f"sqlite:///{(tmp_path / 'site-enc.db').as_posix()}")
+    init_db(engine)
+    SessionFactory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    def override_db():
+        db = SessionFactory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        with TestClient(app) as client:
+            created = client.post(
+                "/api/v1/sites",
+                json={
+                    "name": "Home Lab",
+                    "timezone": "UTC",
+                    "country_code": "US",
+                    "controller_url": "http://192.168.1.88:8000",
+                    "auto_adopt": True,
+                },
+            )
+            assert created.status_code == 201
+            site_id = created.json()["id"]
+            raw_token = created.json()["enrollment_token"]
+
+            # List endpoint still redacts token; DB stores ciphertext only
+            listed = client.get("/api/v1/sites")
+            assert listed.status_code == 200
+            assert "enrollment_token" not in listed.json()[0]
+            with SessionFactory() as db:
+                row = db.get(Site, site_id)
+                assert row is not None
+                assert row.enrollment_token is None
+                assert row.enrollment_token_enc is not None
+                assert row.enrollment_token_enc.startswith("v1:")
+                assert raw_token not in row.enrollment_token_enc
+
+            # Dedicated endpoint decrypts and returns the token for Step 4 auto-fill
+            fetched = client.get(f"/api/v1/sites/{site_id}/enrollment-token")
+            assert fetched.status_code == 200
+            assert fetched.json()["enrollment_token"] == raw_token
+
+            # Rotating updates both hash and encrypted value
+            rotated = client.post(f"/api/v1/sites/{site_id}/rotate-token")
+            assert rotated.status_code == 200
+            new_token = rotated.json()["enrollment_token"]
+            assert new_token != raw_token
+            fetched2 = client.get(f"/api/v1/sites/{site_id}/enrollment-token")
+            assert fetched2.status_code == 200
+            assert fetched2.json()["enrollment_token"] == new_token
+
+            # Legacy site without encrypted token returns actionable 409
+            with SessionFactory() as db:
+                row = db.get(Site, site_id)
+                assert row is not None
+                row.enrollment_token_enc = None
+                db.commit()
+            legacy = client.get(f"/api/v1/sites/{site_id}/enrollment-token")
+            assert legacy.status_code == 409
+            assert "Rotate Token" in legacy.json()["detail"]
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()

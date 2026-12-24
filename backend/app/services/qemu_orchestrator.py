@@ -99,9 +99,11 @@ class QemuOrchestrator:
         asu_fallback_urls: list[str] | None = None,
         source_priority: str = "remote_first",
         http_timeout_sec: float = 60.0,
+        shadow_cache_dir: Path | None = None,
     ) -> None:
         self.builds_dir = builds_dir
         self.qemu_logs_dir = qemu_logs_dir
+        self.shadow_cache_dir = shadow_cache_dir or (builds_dir.parent / "cache" / "qemu-shadow")
         self.asu_base_url = asu_base_url.rstrip("/")
         self.asu_fallback_urls = [
             u.strip().rstrip("/") for u in (asu_fallback_urls or []) if u and u.strip()
@@ -116,6 +118,28 @@ class QemuOrchestrator:
         self.event_hub = event_hub or qemu_event_hub
         self.poll_interval_sec = poll_interval_sec
         self.max_polls = max_polls
+
+    @staticmethod
+    def compute_shadow_cache_key(
+        openwrt_version: str,
+        qemu_target: str,
+        qemu_arch: str,
+        shadow_packages: list[str],
+        uci_defaults_script: str | None,
+    ) -> str:
+        safe_defaults = sanitize_uci_for_shadow_build(uci_defaults_script) or ""
+        canonical = json.dumps(
+            {
+                "version": openwrt_version.strip(),
+                "target": qemu_target.strip().lower(),
+                "arch": qemu_arch.strip().lower(),
+                "packages": sorted(p.strip() for p in shadow_packages if p.strip()),
+                "defaults_sha256": hashlib.sha256(safe_defaults.encode("utf-8")).hexdigest(),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
     def _effective_asu_urls(self) -> list[str]:
         urls: list[str] = []
@@ -194,6 +218,22 @@ class QemuOrchestrator:
                 priority = 2
             candidates.append((priority, candidate))
         if not candidates:
+            for candidate in build_dir.iterdir():
+                if not candidate.is_file():
+                    continue
+                lower = candidate.name.lower()
+                if lower.startswith("qemu-shadow-") or not lower.endswith((".img.gz", ".img")):
+                    continue
+                if "rootfs" in lower and "combined" not in lower:
+                    continue
+                if "combined" in lower and "ext4" in lower:
+                    priority = 0
+                elif "combined" in lower:
+                    priority = 1
+                else:
+                    priority = 2
+                candidates.append((priority, candidate))
+        if not candidates:
             return None
         candidates.sort(key=lambda item: item[0])
         return candidates[0][1]
@@ -203,32 +243,52 @@ class QemuOrchestrator:
         build: FirmwareBuild,
         qemu_target: str,
         qemu_arch: str = "x86_64",
+        shadow_packages: list[str] | None = None,
     ) -> Path | None:
         reusable = self._find_reusable_local_image(build, qemu_target)
         if reusable is not None:
             return reusable
         build_dir = self.builds_dir / build.id
-        if not build_dir.is_dir():
-            return None
-        arch_candidates = sorted(
-            build_dir.glob(f"qemu-shadow-{qemu_arch}*.img*"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if arch_candidates:
-            return arch_candidates[0]
-        if qemu_arch == "x86_64":
-            legacy_candidates = [
-                p
-                for p in sorted(
-                    build_dir.glob("qemu-shadow-*.img*"),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
-                if "aarch64" not in p.name
-            ]
-            if legacy_candidates:
-                return legacy_candidates[0]
+        if build_dir.is_dir():
+            arch_candidates = sorted(
+                build_dir.glob(f"qemu-shadow-{qemu_arch}*.img*"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if arch_candidates:
+                return arch_candidates[0]
+            if qemu_arch == "x86_64":
+                legacy_candidates = [
+                    p
+                    for p in sorted(
+                        build_dir.glob("qemu-shadow-*.img*"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if "aarch64" not in p.name
+                ]
+                if legacy_candidates:
+                    return legacy_candidates[0]
+        if (
+            build.engine != BuildEngine.LOCAL_IMAGEBUILDER.value
+            and self.shadow_cache_dir.is_dir()
+        ):
+            pkgs = (
+                shadow_packages
+                if shadow_packages is not None
+                else filter_packages_for_qemu(list(build.resolved_packages_json or []))[0]
+            )
+            cache_key = self.compute_shadow_cache_key(
+                openwrt_version=build.openwrt_version,
+                qemu_target=qemu_target,
+                qemu_arch=qemu_arch,
+                shadow_packages=pkgs,
+                uci_defaults_script=build.uci_defaults_script,
+            )
+            for suffix in (".img.gz", ".img"):
+                shared = self.shadow_cache_dir / f"qemu-shadow-{qemu_arch}-{cache_key}{suffix}"
+                if shared.is_file() and shared.stat().st_size > 0:
+                    return shared
         return None
 
     async def prepare_and_start_preview(
@@ -480,6 +540,22 @@ class QemuOrchestrator:
         tmp_dest = out_dir / f".tmp-qemu-shadow-{qemu_arch}-{run_id[:8]}{suffix}"
         tmp_dest.write_bytes(art_resp.content)
         tmp_dest.replace(dest)
+
+        try:
+            cache_key = self.compute_shadow_cache_key(
+                openwrt_version=openwrt_version,
+                qemu_target=qemu_target,
+                qemu_arch=qemu_arch,
+                shadow_packages=shadow_packages,
+                uci_defaults_script=uci_defaults_script,
+            )
+            self.shadow_cache_dir.mkdir(parents=True, exist_ok=True)
+            shared_dest = self.shadow_cache_dir / f"qemu-shadow-{qemu_arch}-{cache_key}{suffix}"
+            tmp_shared = self.shadow_cache_dir / f".tmp-qemu-shadow-{qemu_arch}-{run_id[:8]}{suffix}"
+            tmp_shared.write_bytes(art_resp.content)
+            tmp_shared.replace(shared_dest)
+        except OSError:
+            pass
         return dest
 
     async def execute_qemu_run(
@@ -503,13 +579,16 @@ class QemuOrchestrator:
             openwrt_version = build.openwrt_version
             uci_script = build.uci_defaults_script
             build_id = build.id
+            build_target = build.target
             build_engine = build.engine
             report = dict(build.conflict_report_json or {})
             disabled_services = list(report.get("disabled_services", []))
             run_opts = dict(run.checks_json or {})
             run_adoption_check = bool(run_opts.get("run_adoption_check", False))
             timeout_sec = int(run_opts.get("timeout_sec", 180))
-            reusable_img = self.find_cached_shadow_image(build, qemu_target, qemu_arch)
+            reusable_img = self.find_cached_shadow_image(
+                build, qemu_target, qemu_arch, shadow_packages=shadow_pkgs
+            )
 
         expected_packages = [p for p in shadow_pkgs if not p.startswith("-")]
         removed_packages = [p[1:] for p in shadow_pkgs if p.startswith("-")]
@@ -525,16 +604,33 @@ class QemuOrchestrator:
         try:
             if reusable_img is not None:
                 image_path = reusable_img
+                cache_scope = (
+                    "shared cache"
+                    if reusable_img.parent.resolve() == self.shadow_cache_dir.resolve()
+                    else f"build {build_id[:8]}"
+                )
                 await self.event_hub.publish(
                     run_id,
                     {
                         "type": "console",
-                        "line": f"[qemu] Reusing cached {qemu_target} image for build {build_id[:8]}: {image_path.name}",
+                        "line": f"[qemu] Reusing cached {qemu_target} image from {cache_scope}: {image_path.name}",
                     },
                 )
             elif build_engine == BuildEngine.LOCAL_IMAGEBUILDER.value:
                 raise RuntimeError("Local ImageBuilder build cannot fall back to remote ASU.")
             else:
+                if build_target.strip().lower() != qemu_target.lower():
+                    await self.event_hub.publish(
+                        run_id,
+                        {
+                            "type": "console",
+                            "line": (
+                                f"[qemu] Hardware target '{build_target}' produces a flashable firmware image "
+                                f"that QEMU cannot boot directly; building a generic {qemu_target} shadow image "
+                                "once and caching it for reuse."
+                            ),
+                        },
+                    )
                 with session_factory() as db:
                     r = db.get(QemuRun, run_id)
                     if r:

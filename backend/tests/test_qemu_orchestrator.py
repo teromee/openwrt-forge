@@ -745,3 +745,105 @@ async def test_preview_request_id_stop_and_supersede_races(tmp_path: Path) -> No
     finally:
         engine.dispose()
 
+
+@pytest.mark.asyncio
+async def test_qemu_reuses_shared_shadow_cache_across_builds(tmp_path: Path) -> None:
+    import hashlib
+
+    engine = create_db_engine(f"sqlite:///{(tmp_path / 'shared-cache.db').as_posix()}")
+    init_db(engine)
+    SessionFactory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    orch = QemuOrchestrator(
+        builds_dir=tmp_path / "builds",
+        qemu_logs_dir=tmp_path / "qemu-logs",
+        asu_base_url="https://asu.mock.local",
+        qemu_runner_url="http://qemu-runner.mock.local:8001",
+    )
+
+    img_bytes = b"SHADOW-DISK-BYTES"
+    img_sha = hashlib.sha256(img_bytes).hexdigest()
+    asu_calls = 0
+
+    def asu_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal asu_calls
+        if request.url.path == "/api/v1/build":
+            asu_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "request_hash": "hash1",
+                    "bin_dir": "targets/x86/64",
+                    "images": [
+                        {
+                            "name": "openwrt-25.12.7-x86-64-generic-ext4-combined.img.gz",
+                            "sha256": img_sha,
+                        }
+                    ],
+                },
+            )
+        if request.url.path.startswith("/store/"):
+            return httpx.Response(200, content=img_bytes)
+        raise AssertionError(f"Unexpected ASU call: {request.url}")
+
+    runner_image_paths: list[str] = []
+
+    def runner_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        runner_image_paths.append(body["image_path"])
+        return httpx.Response(
+            200,
+            content=(json.dumps({"type": "completed", "status": "passed", "boot_duration_sec": 7.5, "checks": {}}) + "\n").encode(),
+        )
+
+    try:
+        with SessionFactory() as db:
+            b1 = FirmwareBuild(
+                target="mediatek/filogic",
+                profile="cudy_wr3000s-v1",
+                openwrt_version="25.12.7",
+                role="router",
+                builder_mode="simple",
+                engine="asu",
+                requested_packages_json=["luci"],
+                resolved_packages_json=["luci"],
+                conflict_report_json={},
+                status="succeeded",
+                artifacts_json=[{"filename": "router1-sysupgrade.bin"}],
+            )
+            b2 = FirmwareBuild(
+                target="mediatek/filogic",
+                profile="cudy_wr3000s-v1",
+                openwrt_version="25.12.7",
+                role="router",
+                builder_mode="simple",
+                engine="asu",
+                requested_packages_json=["luci"],
+                resolved_packages_json=["luci"],
+                conflict_report_json={},
+                status="succeeded",
+                artifacts_json=[{"filename": "router2-sysupgrade.bin"}],
+            )
+            db.add_all([b1, b2])
+            db.commit()
+            r1_id = orch.create_run_record(db, b1.id, QemuRunCreate()).id
+            r2_id = orch.create_run_record(db, b2.id, QemuRunCreate()).id
+
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(asu_handler)) as asu_client,
+            httpx.AsyncClient(transport=httpx.MockTransport(runner_handler)) as runner_client,
+        ):
+            await orch.execute_qemu_run(
+                r1_id, SessionFactory, asu_http_client=asu_client, runner_http_client=runner_client
+            )
+            await orch.execute_qemu_run(
+                r2_id, SessionFactory, asu_http_client=asu_client, runner_http_client=runner_client
+            )
+
+        assert asu_calls == 1
+        assert len(runner_image_paths) == 2
+        assert "qemu-shadow" in runner_image_paths[1]
+        assert str(orch.shadow_cache_dir) in runner_image_paths[1]
+    finally:
+        engine.dispose()
+
+

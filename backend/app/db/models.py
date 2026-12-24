@@ -35,6 +35,7 @@ class Site(Base):
     country_code: Mapped[str] = mapped_column(String(2), default="US", nullable=False)
     controller_url: Mapped[str] = mapped_column(String(255), nullable=False)
     enrollment_token: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    enrollment_token_enc: Mapped[str | None] = mapped_column(String(512), nullable=True)
     enrollment_token_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     auto_adopt: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)

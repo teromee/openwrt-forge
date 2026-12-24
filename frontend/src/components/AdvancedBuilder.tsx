@@ -11,12 +11,13 @@ import {
   Wifi,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   createBuild,
   generateUci,
   getAsuReleases,
   getEffectiveAddPackages,
+  getSiteEnrollmentToken,
   isBatmanAdvEnabled,
   resolveAsuProfile,
   resolvePackages,
@@ -110,6 +111,44 @@ export function AdvancedBuilder({
   const [showBuildModal, setShowBuildModal] = useState(false);
   const [releaseBranches, setReleaseBranches] = useState<ReleaseBranch[]>([]);
   const [profileLookup, setProfileLookup] = useState<ProfileLookupResponse | null>(null);
+  const [siteTokenLoading, setSiteTokenLoading] = useState(false);
+  const [siteTokenNotice, setSiteTokenNotice] = useState<string | null>(null);
+  const [siteTokenError, setSiteTokenError] = useState<string | null>(null);
+  const siteTokenReqRef = useRef(0);
+
+  function loadSiteToken(siteId: string) {
+    const reqId = ++siteTokenReqRef.current;
+    if (!siteId) {
+      setSiteTokenLoading(false);
+      setSiteTokenNotice(null);
+      setSiteTokenError(null);
+      return;
+    }
+    setSiteTokenLoading(true);
+    setSiteTokenNotice(null);
+    setSiteTokenError(null);
+    getSiteEnrollmentToken(siteId)
+      .then((res) => {
+        if (siteTokenReqRef.current !== reqId) return;
+        setDraft((prev) =>
+          prev.siteId === siteId ? { ...prev, enrollmentToken: res.enrollment_token } : prev
+        );
+        setSiteTokenNotice(`Auto-loaded shared enrollment token for "${res.name}".`);
+      })
+      .catch((err) => {
+        if (siteTokenReqRef.current !== reqId) return;
+        setSiteTokenError(
+          err instanceof Error
+            ? err.message
+            : "Could not load site enrollment token. Rotate token under Sites & Adoption or paste it manually."
+        );
+      })
+      .finally(() => {
+        if (siteTokenReqRef.current === reqId) {
+          setSiteTokenLoading(false);
+        }
+      });
+  }
 
   useEffect(() => {
     getAsuReleases(false)
@@ -966,17 +1005,19 @@ export function AdvancedBuilder({
                   disabled={!draft.adoptionEnabled}
                   value={draft.siteId}
                   onChange={(e) => {
-                    const chosen = sites.find((s) => s.id === e.target.value);
+                    const nextSiteId = e.target.value;
+                    const chosen = sites.find((s) => s.id === nextSiteId);
                     setDraft((prev) => ({
                       ...prev,
                       adoptionEnabled: true,
-                      siteId: e.target.value,
+                      siteId: nextSiteId,
                       controllerUrl: chosen?.controller_url ?? prev.controllerUrl,
                       countryCode: chosen?.country_code ?? prev.countryCode,
                       timezone: chosen?.timezone ?? prev.timezone,
                       autoAdopt: chosen?.auto_adopt ?? prev.autoAdopt,
                       enrollmentToken: chosen ? "" : prev.enrollmentToken,
                     }));
+                    loadSiteToken(nextSiteId);
                   }}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 disabled:cursor-not-allowed"
                 >
@@ -1000,17 +1041,41 @@ export function AdvancedBuilder({
                 />
               </div>
               <div className={`md:col-span-2 ${draft.adoptionEnabled ? "" : "opacity-45"}`}>
-                <label className="mb-1 block text-xs text-slate-400">
-                  Site Enrollment Token
-                </label>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="block text-xs text-slate-400">
+                    Site Enrollment Token
+                  </label>
+                  {draft.siteId && draft.adoptionEnabled && (
+                    <button
+                      type="button"
+                      disabled={siteTokenLoading}
+                      onClick={() => loadSiteToken(draft.siteId)}
+                      className="font-mono text-[10px] text-indigo-300 hover:text-indigo-200 disabled:opacity-40"
+                    >
+                      {siteTokenLoading ? "Loading token..." : "Pull from site"}
+                    </button>
+                  )}
+                </div>
                 <SecretInput
                   disabled={!draft.adoptionEnabled}
                   value={draft.enrollmentToken}
-                  onChange={(val) => setDraft((prev) => ({ ...prev, enrollmentToken: val }))}
-                  placeholder="Paste one-time enrollment token from site creation or rotation"
+                  onChange={(val) => {
+                    setSiteTokenNotice(null);
+                    setDraft((prev) => ({ ...prev, enrollmentToken: val }));
+                  }}
+                  placeholder={
+                    siteTokenLoading
+                      ? "Loading enrollment token from selected site..."
+                      : "Auto-loaded when you select a site, or paste manually"
+                  }
                   className="font-mono text-xs"
                   ariaLabel="Reveal site enrollment token"
                 />
+                {siteTokenError ? (
+                  <p className="mt-1 text-[11px] text-amber-300">{siteTokenError}</p>
+                ) : siteTokenNotice ? (
+                  <p className="mt-1 text-[11px] text-emerald-300">{siteTokenNotice}</p>
+                ) : null}
               </div>
               <div>
                 <label className="mb-1 block text-xs text-slate-400">Router Admin Username</label>
