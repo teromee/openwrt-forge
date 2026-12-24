@@ -271,8 +271,15 @@ def evaluate_service_state(
     return True, f"Verified {parsed_entries} disabled role service(s)."
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
 def evaluate_wifi_radios(wifi_output: str) -> tuple[bool, str]:
-    text = wifi_output.strip()
+    text = _strip_ansi(wifi_output).strip()
     if not text:
         return False, "No wireless PHYs or interfaces reported by iw/sysfs."
     phys = sorted(set(re.findall(r"\bphy\d+\b", text)))
@@ -288,7 +295,7 @@ def evaluate_wifi_radios(wifi_output: str) -> tuple[bool, str]:
 
 
 def evaluate_dsa_network(net_output: str) -> tuple[bool, str]:
-    text = net_output.strip()
+    text = _strip_ansi(net_output).strip()
     if not text:
         return False, "Network interface probe returned empty output."
     has_bridge_or_eth = bool(
@@ -688,10 +695,10 @@ async def _run_uart_probe(
         on_line=on_line,
     )
     if not matched or start_marker not in raw:
-        return False, raw
+        return False, _strip_ansi(raw)
     after_start = raw.split(start_marker, 1)[1]
     body = after_start.split(end_marker, 1)[0]
-    return True, body.strip()
+    return True, _strip_ansi(body).strip()
 
 
 @app.get("/health")
@@ -1025,6 +1032,11 @@ async def run_hil_verification(req: HilBridgeRunRequest) -> StreamingResponse:
                         }
                     )
 
+                    # Silence kernel console printks on ttyS0 so boot dmesg lines don't interleave
+                    # with UART probe sentinels (dmesg ring buffer remains fully readable).
+                    await asyncio.to_thread(ser.write, b"dmesg -n 1 2>/dev/null || true\n")
+                    await asyncio.sleep(0.4)
+
                     # 2. Flash / Storage Read-Only Inspection (MTD for SPI-NAND/NOR/NAND, or /proc/partitions for eMMC/SD)
                     ok_mtd, mtd_out = await _run_uart_probe(
                         ser,
@@ -1157,9 +1169,9 @@ async def run_hil_verification(req: HilBridgeRunRequest) -> StreamingResponse:
                     if req.run_wifi_checks:
                         ok_wifi, wifi_out = await _run_uart_probe(
                             ser,
-                            "ls -1 /sys/class/ieee80211 2>/dev/null; iw dev 2>/dev/null || iwinfo 2>/dev/null || true",
+                            "for i in 1 2 3 4 5; do [ -n \"$(ls /sys/class/ieee80211 2>/dev/null)\" ] && break; sleep 1; done; (ls -1 --color=never /sys/class/ieee80211 2>/dev/null || ls -1 /sys/class/ieee80211 2>/dev/null); iw dev 2>/dev/null || iwinfo 2>/dev/null || true",
                             "WIFI",
-                            15.0,
+                            20.0,
                             stop_event,
                             log_line,
                         )
@@ -1182,10 +1194,10 @@ async def run_hil_verification(req: HilBridgeRunRequest) -> StreamingResponse:
                         }
                     emit({"type": "check", "key": "wifi_radios", "check": checks["wifi_radios"]})
 
-                    # 7. Network & Switch Interfaces (DSA, swconfig, multi-NIC, managed switches)
+                    # 7. Network & Switch Interfaces (DSA, swconfig, multi-NIC, managed switches — BusyBox ip compatible)
                     ok_net, net_out = await _run_uart_probe(
                         ser,
-                        "ip -br link 2>/dev/null; ip -4 -br addr 2>/dev/null; bridge vlan show 2>/dev/null | head -n 10 || true",
+                        "ip link show 2>/dev/null; ip -4 addr show 2>/dev/null; ls -1 /sys/class/net 2>/dev/null; bridge vlan show 2>/dev/null | head -n 10 || true",
                         "NET",
                         15.0,
                         stop_event,

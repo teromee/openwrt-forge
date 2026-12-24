@@ -48,7 +48,7 @@ const SAFE_DIAGNOSTIC_PRESETS: { label: string; cmd: string }[] = [
   { label: "MTD / Partitions", cmd: "cat /proc/mtd 2>/dev/null; cat /proc/partitions 2>/dev/null" },
   { label: "Flash / Storage dmesg", cmd: "dmesg | grep -iE 'spi-nand|spi-nor|nand|mmc|emmc|flash' | head -n 20" },
   { label: "Wi-Fi Radios", cmd: "iw dev" },
-  { label: "Network / Switch", cmd: "ip -br link && ip -4 -br addr" },
+  { label: "Network / Switch", cmd: "ip link show && ip -4 addr show" },
   { label: "OpenWrt Release", cmd: "cat /etc/openwrt_release" },
 ];
 

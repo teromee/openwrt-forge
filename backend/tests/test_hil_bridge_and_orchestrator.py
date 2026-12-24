@@ -290,6 +290,18 @@ def test_uart_guardrails_allow_readonly_and_block_destructive() -> None:
     assert bridge_mod.detect_flash_chip("spi-nand spi0.0: ESMT F50L1G41LC SPI NAND") == "F50L1G41LC"
     assert bridge_mod.detect_flash_chip("SPI-NAND Flash: W25N01GV (128 MiB)") == "W25N01GV"
 
+    # BusyBox colored ls output for /sys/class/ieee80211 & standard ip link/addr output
+    wifi_ok, wifi_detail = bridge_mod.evaluate_wifi_radios("\x1b[1;36mphy0\x1b[m\n\x1b[1;36mphy1\x1b[m\n")
+    assert wifi_ok is True
+    assert "phy0,phy1" in wifi_detail
+
+    net_ok, _ = bridge_mod.evaluate_dsa_network(
+        "2: eth0: <BROADCAST,MULTICAST,UP> mtu 1500\n"
+        "8: br-lan: <BROADCAST,MULTICAST,UP> mtu 1500\n"
+        "    inet 192.168.1.1/24 brd 192.168.1.255 scope global br-lan\n"
+    )
+    assert net_ok is True
+
 
 def test_hil_bridge_full_ram_only_run_and_guardrails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
