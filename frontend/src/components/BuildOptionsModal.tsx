@@ -109,6 +109,13 @@ export function BuildOptionsModal({ open, targetLabel, onConfirm, onCancel }: Pr
           })}
         </div>
 
+        <p className="mt-3 text-[11px] text-slate-400">
+          Note: OpenWrt combines filesystem and image type on most routers—for example, selecting{" "}
+          <span className="font-mono text-slate-300">squashfs</span> and{" "}
+          <span className="font-mono text-slate-300">sysupgrade</span> produces a single{" "}
+          <span className="font-mono text-indigo-300">squashfs-sysupgrade.bin</span> file.
+        </p>
+
         {selected.length === 0 && (
           <p className="mt-3 text-xs text-amber-300">
             Select at least one image format to continue.

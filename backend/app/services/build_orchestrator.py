@@ -74,6 +74,13 @@ def format_friendly_artifact_name(
     model_slug = _clean_router_model(profile)
     ver_clean = re.sub(r"[^a-zA-Z0-9._-]+", "", openwrt_version) or "custom"
     type_clean = re.sub(r"[^a-zA-Z0-9_-]+", "", image_type)
+    lower_orig = original_filename.lower()
+    lower_type = type_clean.lower()
+    if type_clean:
+        if "squashfs" in lower_orig and "squashfs" not in lower_type:
+            type_clean = f"squashfs-{type_clean}"
+        elif "ext4" in lower_orig and "ext4" not in lower_type:
+            type_clean = f"ext4-{type_clean}"
     ext = _extract_extension(original_filename)
     if type_clean:
         return f"{role_prefix}_{model_slug}_OpenWrt-{ver_clean}-{type_clean}{ext}"

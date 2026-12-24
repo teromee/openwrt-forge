@@ -264,6 +264,16 @@ def test_parse_release_branches_and_friendly_artifact_names() -> None:
         )
         == "Router_Generic_OpenWrt-25.12.6-combined-ext4.img.gz"
     )
+    assert (
+        format_friendly_artifact_name(
+            "router",
+            "cudy_wr3000s-v1",
+            "25.12.7",
+            "openwrt-25.12.7-mediatek-filogic-cudy_wr3000s-v1-squashfs-sysupgrade.bin",
+            "sysupgrade",
+        )
+        == "Router_WR3000S_OpenWrt-25.12.7-squashfs-sysupgrade.bin"
+    )
 
 
 def test_uci_generator_sets_router_admin_username_and_password() -> None:
