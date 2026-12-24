@@ -4,6 +4,7 @@ import {
   Clock,
   Copy,
   Cpu,
+  Download,
   Loader2,
   MinusCircle,
   Power,
@@ -38,9 +39,11 @@ const ORDERED_HIL_CHECKS: { key: string; label: string }[] = [
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-9;?]*[a-zA-Z]/g;
+// eslint-disable-next-line no-control-regex
+const NUL_RE = /\x00/g;
 
 function stripAnsi(text: string): string {
-  return text.replace(ANSI_RE, "");
+  return text.replace(ANSI_RE, "").replace(NUL_RE, "");
 }
 
 function isCheckItem(val: unknown): val is QemuCheckItem {
@@ -302,18 +305,57 @@ export function HilConsoleModal({ runId, benchName, onClose, onRunUpdated }: Pro
                 <Terminal className="h-3.5 w-3.5 text-indigo-400" />
                 Live 3.3V UART Console ({uartLines.length} lines)
               </span>
-              <button
-                type="button"
-                onClick={async () => {
-                  await copyToClipboard(uartLines.join("\n"));
-                  setCopied(true);
-                  window.setTimeout(() => setCopied(false), 1500);
-                }}
-                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
-              >
-                <Copy className="h-3 w-3" />
-                {copied ? "Copied" : "Copy Log"}
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={uartLines.length === 0}
+                  onClick={async () => {
+                    const ok = await copyToClipboard(uartLines.join("\n"));
+                    if (ok) {
+                      setCopied(true);
+                      window.setTimeout(() => setCopied(false), 1800);
+                    } else {
+                      setErrorBanner("Browser blocked clipboard copy — use Download Log instead.");
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <Copy className="h-3 w-3" />
+                  {copied ? "Copied!" : "Copy Log"}
+                </button>
+                <button
+                  type="button"
+                  disabled={uartLines.length === 0}
+                  onClick={async () => {
+                    let fullText = uartLines.join("\n");
+                    if (runId) {
+                      try {
+                        const res = await getHilUartLog(runId);
+                        if (res.uart && res.uart.length > fullText.length) {
+                          fullText = stripAnsi(res.uart);
+                        }
+                      } catch {
+                        // Fall back to currently streamed lines
+                      }
+                    }
+                    const profileSlug = (run?.shadow_profile_used ?? "dut").replace(/[^A-Za-z0-9._-]+/g, "_");
+                    const runShort = (runId ?? "run").slice(0, 8);
+                    const blob = new Blob([fullText + "\n"], { type: "text/plain;charset=utf-8" });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = `hil-uart-${profileSlug}-${runShort}.log`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <Download className="h-3 w-3" />
+                  Download Log
+                </button>
+              </div>
             </div>
             <pre
               ref={preRef}
